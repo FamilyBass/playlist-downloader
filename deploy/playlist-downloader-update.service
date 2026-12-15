@@ -1,0 +1,9 @@
+[Unit]
+Description=Family Downloader - mise à jour automatique depuis les releases GitHub
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/playlist-downloader/deploy/update.sh --auto
+Nice=15

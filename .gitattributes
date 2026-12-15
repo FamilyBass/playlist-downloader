@@ -1,0 +1,4 @@
+# Scripts et unités systemd exécutés sur le Pi : toujours en LF.
+*.sh      text eol=lf
+*.service text eol=lf
+*.timer   text eol=lf

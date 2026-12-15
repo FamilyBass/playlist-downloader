@@ -1,0 +1,53 @@
+[Unit]
+Description=Family Downloader - playlists YouTube/SoundCloud en WAV
+Documentation=https://github.com/FamilyBass/playlist-downloader
+After=network-online.target family-planning.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=playlist-downloader
+Group=playlist-downloader
+WorkingDirectory=/var/lib/playlist-downloader
+# Configuration (FAMILY_DL_*), chmod 640 root:playlist-downloader
+EnvironmentFile=/etc/playlist-downloader/env
+# yt-dlp, deno (moteur JavaScript requis par YouTube) installés par update-ytdlp.sh
+Environment=PATH=/opt/playlist-downloader/bin:/usr/local/bin:/usr/bin:/bin
+Environment=HOME=/var/lib/playlist-downloader
+ExecStart=/opt/playlist-downloader/playlist-downloader
+Restart=on-failure
+RestartSec=3
+
+# Ressources : le Pi 3 est partagé avec Family Planning, qui reste prioritaire.
+Nice=10
+CPUWeight=50
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+MemoryMax=512M
+TasksMax=64
+
+# Durcissement
+NoNewPrivileges=true
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+RestrictNamespaces=true
+LockPersonality=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+UMask=0077
+# Seul dossier accessible en écriture. Dossier de travail sur un disque USB :
+# l'ajouter via « systemctl edit playlist-downloader » (voir docs/DEPLOIEMENT.md).
+ReadWritePaths=/var/lib/playlist-downloader
+
+[Install]
+WantedBy=multi-user.target
