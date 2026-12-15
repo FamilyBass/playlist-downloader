@@ -1,0 +1,4 @@
+{"id": "123", "title": "Mon set", "_type": "playlist", "entries": [
+ {"_type": "url", "ie_key": "Soundcloud", "id": "1001", "url": "https://api.soundcloud.com/tracks/1001", "title": "Morceau SC", "duration": 245.3, "uploader": "Artiste SC", "thumbnail": "https://i1.sndcdn.com/artworks-000-t500x500.jpg"},
+ {"_type": "url", "ie_key": "Soundcloud", "url": "https://soundcloud.com/artiste/morceau-2"}
+]}

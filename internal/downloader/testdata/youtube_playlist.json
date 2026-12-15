@@ -1,0 +1,9 @@
+{"id": "PLxyz", "title": "Mix Family Bass", "_type": "playlist", "webpage_url": "https://www.youtube.com/playlist?list=PLxyz", "entries": [
+ {"_type": "url", "ie_key": "Youtube", "id": "dQw4w9WgXcQ", "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ", "title": "Titre Un", "duration": 212.0, "channel": "Chaîne A", "uploader": "Chaîne A", "thumbnails": [{"url": "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg?sqp=x", "height": 94, "width": 168}, {"url": "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg?sqp=y", "height": 404, "width": 720}], "live_status": null},
+ {"_type": "url", "ie_key": "Youtube", "id": "aaaaaaaaaaa", "url": "https://www.youtube.com/watch?v=aaaaaaaaaaa", "title": "[Private video]", "duration": null, "thumbnails": []},
+ {"_type": "url", "ie_key": "Youtube", "id": "bbbbbbbbbbb", "url": "https://www.youtube.com/watch?v=bbbbbbbbbbb", "title": "Set de 3 heures", "duration": 10800, "channel": "Chaîne B"},
+ {"_type": "url", "ie_key": "Youtube", "id": "ccccccccccc", "url": "https://www.youtube.com/watch?v=ccccccccccc", "title": "En direct", "duration": null, "live_status": "is_live"},
+ {"_type": "url", "ie_key": "Youtube", "id": "ddddddddddd", "url": "https://evil.example/watch?v=ddddddddddd", "title": "URL piégée", "duration": "180"},
+ {"_type": "url", "ie_key": "Youtube", "id": "eeeeeeeeeee", "url": "https://www.youtube.com/watch?v=eeeeeeeeeee", "title": "Titre\nsur deux lignes", "duration": 61.5, "artists": ["X", "Y"], "thumbnails": "pas une liste"},
+ null
+]}
