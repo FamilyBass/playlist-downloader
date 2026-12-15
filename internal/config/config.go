@@ -84,8 +84,10 @@ func Load() (Config, error) {
 		MinFreeBytes:     int64(num("FAMILY_DL_MIN_FREE_MB", 1024)) << 20,
 		MaxQueued:        num("FAMILY_DL_MAX_QUEUED", 2),
 		JobTTL:           time.Duration(num("FAMILY_DL_JOB_TTL_MINUTES", 30)) * time.Minute,
-		AbandonAfter:     time.Duration(num("FAMILY_DL_ABANDON_MINUTES", 3)) * time.Minute,
-		AuditRetention:   time.Duration(num("FAMILY_DL_AUDIT_DAYS", 30)) * 24 * time.Hour,
+		// Tâche abandonnée (page fermée, plus aucune connexion) : annulée après ce délai.
+		// Assez long pour qu'un téléphone mis en veille quelques minutes ne perde rien.
+		AbandonAfter:   time.Duration(num("FAMILY_DL_ABANDON_MINUTES", 10)) * time.Minute,
+		AuditRetention: time.Duration(num("FAMILY_DL_AUDIT_DAYS", 30)) * 24 * time.Hour,
 	}
 
 	if len(c.AllowedRoles) == 0 {
