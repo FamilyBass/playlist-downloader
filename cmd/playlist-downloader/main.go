@@ -146,6 +146,7 @@ func main() {
 			MaxTracks:     cfg.MaxTracks,
 			MaxTrackMin:   int(cfg.MaxTrackDuration.Minutes()),
 			JobTTLMin:     int(cfg.JobTTL.Minutes()),
+			AbandonMin:    int(cfg.AbandonAfter.Minutes()),
 			Tools:         func() handlers.Tools { return tools.Load().(handlers.Tools) },
 			Static:        frontend.Dist(),
 		}),

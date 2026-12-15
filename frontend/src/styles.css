@@ -1,0 +1,135 @@
+/* Thème partagé avec Family Planning (copié, pas mutualisé) : mêmes couleurs,
+   en-tête, cartes, boutons, formulaires, alertes et badges. */
+:root {
+  --bg: #0a0a0a;
+  --surface: #161616;
+  --surface-2: #1f1f1f;
+  --border: #2e2e2e;
+  --text: #f5f5f5;
+  --muted: #a3a3a3;
+  --accent: #e11d2e;
+  --accent-hover: #ff3343;
+  --green: #22c55e;
+  color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+img { max-width: 100%; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 16px/1.5 system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  overflow-x: hidden; overflow-wrap: anywhere;
+}
+h1 { font-size: 1.6rem; margin: 0.8rem 0 0.4rem; text-transform: uppercase; letter-spacing: 0.04em; }
+h2 { font-size: 1.2rem; margin: 0.4rem 0; }
+a { color: var(--accent-hover); }
+.muted { color: var(--muted); }
+.small { font-size: 0.85rem; }
+.center { display: grid; place-items: center; min-height: 100vh; }
+
+.header {
+  position: sticky; top: 0; z-index: 10;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 1rem;
+  padding: 0.5rem 1rem; background: #000; border-bottom: 2px solid var(--accent);
+}
+.header-logo { height: 44px; width: 44px; border-radius: 50%; }
+.brand { flex: 1; min-width: 0; font-weight: 800; text-transform: uppercase; letter-spacing: 0.04em; }
+.header-user { display: flex; align-items: center; gap: 0.5rem; }
+
+.container { max-width: 820px; margin: 0 auto; padding: 0.5rem 1rem 3rem; }
+
+.card {
+  background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+  padding: 1rem; margin: 0.75rem 0;
+}
+
+.btn {
+  font: inherit; font-weight: 600; cursor: pointer; min-height: 44px; padding: 0.5rem 1rem;
+  border-radius: 10px; border: 1px solid var(--border); background: var(--surface-2); color: var(--text);
+  display: inline-flex; align-items: center; justify-content: center; text-decoration: none; gap: 0.4rem;
+}
+.btn.small { min-height: 36px; padding: 0.25rem 0.75rem; font-size: 0.85rem; }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.btn.primary:hover:not(:disabled) { background: var(--accent-hover); }
+.btn.ghost { background: transparent; }
+.btn.danger { background: transparent; border-color: var(--accent); color: var(--accent-hover); }
+.btn:disabled { opacity: 0.45; cursor: not-allowed; }
+:focus-visible { outline: 3px solid #fff; outline-offset: 2px; }
+
+.form { display: grid; gap: 0.75rem; }
+label { display: grid; gap: 0.25rem; font-size: 0.9rem; color: var(--muted); }
+input, select, textarea {
+  font: inherit; color: var(--text); background: #0f0f0f; border: 1px solid var(--border);
+  border-radius: 8px; padding: 0.6rem 0.75rem; min-height: 44px; width: 100%;
+}
+input[type='checkbox'] { width: 22px; height: 22px; min-height: 0; accent-color: var(--accent); }
+input:focus, select:focus, textarea:focus { border-color: var(--accent); outline: none; }
+
+.alert { padding: 0.6rem 0.9rem; border-radius: 8px; margin: 0.5rem 0; border: 1px solid; }
+.alert.error { background: #2a0a0d; border-color: var(--accent); color: #ffb3ba; }
+.alert.ok { background: #0b2314; border-color: var(--green); color: #b6f0c8; }
+.alert.info { background: var(--surface-2); border-color: var(--border); }
+
+.badge {
+  display: inline-block; font-size: 0.7rem; padding: 0.1rem 0.5rem; margin-left: 0.5rem;
+  border-radius: 999px; background: var(--surface-2); border: 1px solid var(--border); color: var(--muted); width: fit-content;
+}
+.badge.red { background: var(--accent); border-color: var(--accent); color: #fff; }
+.badge.green { border-color: var(--green); color: var(--green); }
+
+.row { display: flex; gap: 0.5rem; align-items: center; margin: 0.5rem 0; }
+.row.wrap { flex-wrap: wrap; }
+.row.between { justify-content: space-between; }
+
+.login { max-width: 400px; margin: 0 auto; padding: 2rem 1rem; text-align: center; }
+.login-logo { width: 180px; height: 180px; border-radius: 50%; box-shadow: 0 0 0 3px var(--accent); }
+.login .form { text-align: left; margin-top: 1.5rem; }
+
+/* ---- Propre au téléchargeur ---- */
+
+.tracks { list-style: none; margin: 0.5rem 0 0; padding: 0; }
+.track { display: flex; align-items: center; gap: 0.75rem; padding: 0.6rem 0; border-top: 1px solid var(--border); }
+.track:first-child { border-top: 0; }
+.track.disabled { opacity: 0.55; }
+.track-select { display: flex; padding: 0.4rem; margin: -0.4rem; cursor: pointer; }
+.track-info { flex: 1; min-width: 0; display: grid; gap: 0.2rem; cursor: default; }
+.track-select + .thumb + .track-info { cursor: pointer; }
+.track-title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.track-num { color: var(--muted); font-variant-numeric: tabular-nums; font-weight: 400; }
+.thumb { flex: 0 0 auto; width: 64px; height: 36px; object-fit: cover; border-radius: 4px; background: var(--surface-2); }
+.err { color: #ffb3ba; }
+
+.progress { height: 6px; background: var(--surface-2); border-radius: 999px; overflow: hidden; }
+.progress.big { height: 12px; margin: 0.75rem 0; }
+.progress > span { display: block; height: 100%; background: var(--accent); transition: width 0.4s ease; }
+
+.summary {
+  position: sticky; bottom: 0; z-index: 5; display: grid; gap: 0.5rem;
+  margin: 0.75rem -1rem -1rem; padding: 0.75rem 1rem 1rem;
+  background: var(--surface); border-top: 1px solid var(--border); border-radius: 0 0 12px 12px;
+}
+.summary p { margin: 0; }
+.center-text { text-align: center; }
+
+.footer {
+  margin: 2rem auto 0; padding-top: 1rem; max-width: 820px;
+  border-top: 1px solid var(--border); color: var(--muted); font-size: 0.8rem;
+}
+.login .footer { text-align: left; }
+
+@media (max-width: 520px) {
+  .header { padding: 0.5rem 0.75rem; padding-left: max(0.75rem, env(safe-area-inset-left)); padding-right: max(0.75rem, env(safe-area-inset-right)); gap: 0.4rem 0.75rem; }
+  .header-logo { height: 36px; width: 36px; }
+  .header-user .muted { display: none; }
+  .container { padding: 0.5rem 0.75rem 3rem; padding-left: max(0.75rem, env(safe-area-inset-left)); padding-right: max(0.75rem, env(safe-area-inset-right)); }
+  h1 { font-size: 1.35rem; }
+  .card { padding: 0.9rem; }
+  .summary { margin: 0.75rem -0.9rem -0.9rem; padding: 0.75rem 0.9rem 0.9rem; padding-bottom: max(0.9rem, env(safe-area-inset-bottom)); }
+  .row.wrap > .btn { flex: 1 1 auto; }
+  .thumb { width: 48px; height: 27px; }
+  .login { padding: 1.5rem 1rem; }
+  .login-logo { width: 140px; height: 140px; }
+}

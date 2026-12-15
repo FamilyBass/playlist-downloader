@@ -55,6 +55,7 @@ type Options struct {
 	MaxTracks     int
 	MaxTrackMin   int
 	JobTTLMin     int
+	AbandonMin    int
 	Tools         func() Tools
 	Static        fs.FS // nil dans les tests
 	RateLimits    *RateLimits
@@ -199,6 +200,7 @@ func (s *server) config(w http.ResponseWriter, r *http.Request) {
 		"max_tracks":        s.MaxTracks,
 		"max_track_minutes": s.MaxTrackMin,
 		"job_ttl_minutes":   s.JobTTLMin,
+		"abandon_minutes":   s.AbandonMin,
 		"formats":           downloader.Formats(),
 	})
 }
