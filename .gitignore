@@ -1,0 +1,14 @@
+frontend/node_modules/
+frontend/dist/*
+!frontend/dist/.gitkeep
+*.tsbuildinfo
+/bin/
+/dist/
+/playlist-downloader
+/playlist-downloader.exe
+!/cmd/playlist-downloader/
+!/deploy/playlist-downloader*
+.env
+# Dossiers de travail locaux (WAV temporaires, journal d'audit)
+/work/
+/data/
