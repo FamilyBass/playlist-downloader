@@ -61,7 +61,7 @@ jobs:
           mkdir -p dist
           go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o "dist/${NAME}" ./cmd/playlist-downloader
           cd dist && sha256sum "${NAME}" > "${NAME}.sha256"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: playlist-downloader-linux-${{ matrix.goarch }}
           path: dist/*
