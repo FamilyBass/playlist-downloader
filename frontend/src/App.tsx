@@ -81,8 +81,9 @@ export default function App() {
                 <p className="alert info">Adresse de connexion non configurée (FAMILY_DL_PLANNING_LOGIN_URL).</p>
               )}
               <p className="muted small">
-                Si tu reviens ici sans être connecté, le cookie de session n'est pas partagé entre les deux sites
-                (FAMILY_PLANNING_COOKIE_DOMAIN côté Family Planning).
+                Tu reviens sur cette page alors que tu es connecté au planning ? Déconnecte-toi du planning puis
+                reconnecte-toi, et réessaie. Si ça continue, préviens un organisateur (réglage
+                FAMILY_PLANNING_COOKIE_DOMAIN côté Family Planning).
               </p>
             </>
           )}
