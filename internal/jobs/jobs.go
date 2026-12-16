@@ -108,7 +108,6 @@ type Job struct {
 	id         string
 	owner      int64
 	title      string
-	album      string // titre de la playlist (étiquette album), vide pour un titre seul
 	format     downloader.Format
 	state      string
 	createdAt  time.Time
@@ -370,9 +369,6 @@ func (m *Manager) Create(userID int64, inspectionID string, items []int, formatI
 		ctx: ctx, cancel: cancel, changed: make(chan struct{}),
 		handoff: make(chan *Track), streamDone: make(chan struct{}),
 	}
-	if ins.data.IsPlaylist {
-		j.album = ins.data.Title
-	}
 	m.jobs[id] = j
 	m.pending = append(m.pending, j)
 	m.audit(userID, ins.host, len(tracks))
@@ -465,9 +461,6 @@ func (m *Manager) process(j *Job) {
 		m.notifyLocked(j)
 		m.mu.Unlock()
 		meta.Title, meta.Artist = t.Title, t.Artist
-		if j.album != "" {
-			meta.Album, meta.Track = j.album, strconv.Itoa(t.Index)
-		}
 		if meta.Comment == "" {
 			meta.Comment = t.url
 		}

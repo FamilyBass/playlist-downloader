@@ -60,9 +60,11 @@ func FormatByID(id string) (Format, bool) {
 }
 
 // Meta : métadonnées écrites dans le WAV (étiquettes RIFF INFO et ID3).
-// Champs vides = inconnus (non écrits).
+// Champs vides = inconnus (non écrits). Cover : image de la pochette
+// téléchargée (chemin local, dans le dossier de la tâche), vide si aucune.
 type Meta struct {
 	Title, Artist, Album, Genre, Year, Track, Comment string
+	Cover                                             string
 }
 
 // Fetched : piste audio téléchargée et informations complètes du morceau

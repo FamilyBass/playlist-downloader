@@ -256,6 +256,7 @@ func soundCloudSlug(u string) (title, artist string) {
 type rawMeta struct {
 	Title       flexString  `json:"title"`
 	Track       flexString  `json:"track"`
+	TrackNumber flexString  `json:"track_number"`
 	Artist      flexString  `json:"artist"`
 	Artists     flexStrings `json:"artists"`
 	Creator     flexString  `json:"creator"`
@@ -304,6 +305,9 @@ func ParseMeta(data []byte) (Meta, float64) {
 		Artist: clip(first(string(r.Artist), strings.Join(r.Artists, ", "), string(r.Creator), string(r.Uploader), string(r.Channel)), 200),
 		Album:  clip(string(r.Album), 200),
 		Genre:  clip(first(string(r.Genre), strings.Join(r.Genres, ", ")), 100),
+	}
+	if n, err := strconv.Atoi(string(r.TrackNumber)); err == nil && n > 0 && n < 1000 {
+		m.Track = strconv.Itoa(n) // numéro sur l'album d'origine (pas la position dans la playlist)
 	}
 	for _, d := range []flexString{r.ReleaseYear, r.ReleaseDate, r.UploadDate} {
 		if y := yearPattern.FindString(string(d)); y != "" {

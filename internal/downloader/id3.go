@@ -10,12 +10,13 @@ import (
 )
 
 // AppendID3 ajoute à la fin d'un WAV un bloc RIFF « id3 » contenant une
-// étiquette ID3v2.3 (titre, artiste, album, genre, année, piste, commentaire).
+// étiquette ID3v2.3 (titre, artiste, album, genre, année, piste, commentaire
+// et pochette JPEG si cover n'est pas vide).
 // Les logiciels de DJ (Rekordbox, Serato, Traktor…) lisent cette étiquette et
 // ignorent souvent les champs RIFF INFO écrits par ffmpeg. La taille RIFF de
 // l'en-tête est mise à jour en conséquence.
-func AppendID3(path string, m Meta) error {
-	tag := buildID3(m)
+func AppendID3(path string, m Meta, cover []byte) error {
+	tag := buildID3(m, cover)
 	if tag == nil {
 		return nil
 	}
@@ -59,7 +60,7 @@ func AppendID3(path string, m Meta) error {
 }
 
 // buildID3 construit une étiquette ID3v2.3 (nil si aucun champ).
-func buildID3(m Meta) []byte {
+func buildID3(m Meta, cover []byte) []byte {
 	var frames bytes.Buffer
 	for _, fr := range []struct{ id, v string }{
 		{"TIT2", m.Title}, {"TPE1", m.Artist}, {"TALB", m.Album}, {"TCON", m.Genre},
@@ -79,6 +80,11 @@ func buildID3(m Meta) []byte {
 			body = append(body, 0)
 		}
 		writeFrame(&frames, "COMM", append(body, enc[1:]...))
+	}
+	if len(cover) > 0 {
+		// APIC : encodage, type MIME, type d'image (3 = recto), description vide, image.
+		body := append([]byte("\x00image/jpeg\x00\x03\x00"), cover...)
+		writeFrame(&frames, "APIC", body)
 	}
 	if frames.Len() == 0 {
 		return nil

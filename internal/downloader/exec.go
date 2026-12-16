@@ -80,7 +80,7 @@ func (x *Exec) InspectArgs(url string, maxEntries int) []string {
 // FetchArgs : meilleure piste audio d'un seul morceau.
 func (x *Exec) FetchArgs(url, dir, base string, maxDuration time.Duration) []string {
 	// "%" a un sens dans les modèles de sortie de yt-dlp : on l'échappe dans le chemin.
-	out := strings.ReplaceAll(filepath.Join(dir, base), "%", "%%") + ".src.%(ext)s"
+	prefix := strings.ReplaceAll(filepath.Join(dir, base), "%", "%%")
 	return append(x.ytdlpBase(),
 		"--no-playlist",
 		"-f", "bestaudio/best",
@@ -90,8 +90,11 @@ func (x *Exec) FetchArgs(url, dir, base string, maxDuration time.Duration) []str
 		"--progress", "--newline",
 		"--progress-template", "download:PROG %(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.total_bytes_estimate)s",
 		"--print", "after_move:FILE %(filepath)s",
-		"--print", "after_move:META %(.{title,track,artist,artists,creator,uploader,channel,album,genre,genres,release_year,release_date,upload_date,duration,webpage_url})j",
-		"-o", out,
+		"--print", "after_move:META %(.{title,track,track_number,artist,artists,creator,uploader,channel,album,genre,genres,release_year,release_date,upload_date,duration,webpage_url})j",
+		// Pochette : image du morceau, convertie ensuite par ffmpeg (CoverArgs).
+		"--write-thumbnail",
+		"-o", prefix+".src.%(ext)s",
+		"-o", "thumbnail:"+prefix+".cover.%(ext)s",
 		"--", url,
 	)
 }
@@ -125,6 +128,64 @@ func (x *Exec) ConvertArgs(src, dst string, f Format, m Meta) []string {
 		"-f", "wav",
 		"file:"+dst,
 	)
+}
+
+// CoverArgs : pochette en JPEG de 600 px au plus (ID3), quel que soit le
+// format d'origine (WebP sur YouTube, JPEG ou PNG sur SoundCloud).
+func (x *Exec) CoverArgs(src, dst string) []string {
+	return []string{
+		"-nostdin", "-hide_banner", "-loglevel", "error", "-nostats",
+		"-y",
+		"-i", "file:" + src,
+		"-map", "0:v:0", "-frames:v", "1",
+		"-vf", "scale=w='min(600,iw)':h='min(600,ih)':force_original_aspect_ratio=decrease",
+		"-q:v", "3",
+		"-threads", "1",
+		"-f", "mjpeg",
+		"file:" + dst,
+	}
+}
+
+// maxCoverBytes : pochette plus grosse ignorée (elle irait dans chaque WAV).
+const maxCoverBytes = 1 << 20
+
+// cover convertit la pochette téléchargée en JPEG et renvoie ses octets (nil
+// si absente ou inutilisable : le WAV est alors produit sans pochette).
+func (x *Exec) cover(ctx context.Context, src string) []byte {
+	if src == "" {
+		return nil
+	}
+	defer os.Remove(src)
+	dst := src + ".jpg"
+	defer os.Remove(dst)
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	if _, err := run(ctx, x.Ffmpeg, x.CoverArgs(src, dst), func(r io.Reader) error {
+		_, err := io.Copy(io.Discard, r)
+		return err
+	}); err != nil {
+		return nil
+	}
+	b, err := os.ReadFile(dst)
+	if err != nil || len(b) < 4 || len(b) > maxCoverBytes || b[0] != 0xFF || b[1] != 0xD8 {
+		return nil
+	}
+	return b
+}
+
+// findCover renvoie la pochette écrite par yt-dlp pour ce morceau (vide si aucune).
+func findCover(dir, base string) string {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return ""
+	}
+	for _, e := range entries {
+		n := e.Name()
+		if e.Type().IsRegular() && strings.HasPrefix(n, base+".cover.") && !strings.HasSuffix(n, ".part") && !strings.HasSuffix(n, ".jpg.jpg") {
+			return filepath.Join(dir, n)
+		}
+	}
+	return ""
 }
 
 func (x *Exec) Inspect(ctx context.Context, url string, maxEntries int) (*Inspection, error) {
@@ -207,6 +268,7 @@ func (x *Exec) Fetch(ctx context.Context, url, dir, base string, maxDuration tim
 		progress(1)
 	}
 	info.Path = file
+	info.Meta.Cover = findCover(dir, base)
 	return info, nil
 }
 
@@ -233,7 +295,7 @@ func (x *Exec) Convert(ctx context.Context, src, dst string, f Format, m Meta, d
 		}
 		return &UserError{Msg: "Échec de la conversion en WAV", Detail: err.Error() + " : " + stderr}
 	}
-	if err := AppendID3(dst, m); err != nil {
+	if err := AppendID3(dst, m, x.cover(ctx, m.Cover)); err != nil {
 		// Le WAV reste utilisable (étiquettes RIFF INFO déjà écrites).
 		log.Printf("étiquette ID3 de %s : %v", filepath.Base(dst), err)
 	}

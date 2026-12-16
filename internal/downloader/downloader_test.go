@@ -36,6 +36,12 @@ func argAfter(args []string, flag string) string {
 
 func fakeTool(mode string, args []string) int {
 	switch {
+	case slices.Contains(args, "-frames:v"): // ffmpeg : pochette
+		if mode == "cover-fail" {
+			return 1
+		}
+		os.WriteFile(strings.TrimPrefix(args[len(args)-1], "file:"), []byte("\xFF\xD8\xFFjpeg"), 0o600)
+		return 0
 	case slices.Contains(args, "-progress"): // ffmpeg
 		if mode == "ffmpeg-fail" {
 			fmt.Fprintln(os.Stderr, "Invalid data found when processing input")
@@ -71,6 +77,9 @@ func fakeTool(mode string, args []string) int {
 		tpl := argAfter(args, "-o")
 		path := strings.ReplaceAll(strings.Replace(tpl, "%(ext)s", "webm", 1), "%%", "%")
 		os.WriteFile(path, []byte("audio"), 0o600)
+		if slices.Contains(args, "--write-thumbnail") {
+			os.WriteFile(strings.Replace(path, ".src.webm", ".cover.webp", 1), []byte("RIFFwebp"), 0o600)
+		}
 		fmt.Println("PROG 50 NA 100")
 		fmt.Println("PROG 100 100 NA")
 		fmt.Println("FILE " + path)
@@ -104,6 +113,9 @@ func TestArgsNeverLetURLBeAnOption(t *testing.T) {
 				t.Errorf("%s : %s manquant", name, want)
 			}
 		}
+	}
+	if fa := x.FetchArgs(url, "/w", "01", time.Minute); !slices.Contains(fa, "--write-thumbnail") || !slices.Contains(fa, "thumbnail:"+filepath.Join("/w", "01")+".cover.%(ext)s") {
+		t.Errorf("pochette : %v", fa)
 	}
 	if got := argAfter(x.InspectArgs(url, 50), "--playlist-end"); got != "51" {
 		t.Errorf("--playlist-end : %q", got)
@@ -262,6 +274,11 @@ func TestFetchAndConvertWithFakeProcess(t *testing.T) {
 	}
 	src := got.Path
 	want := Meta{Title: "Dub échelle", Artist: "Sélecta B", Genre: "Dub, Roots", Year: "2024", Comment: "https://soundcloud.com/selecta-b/dub-echelle"}
+	if got.Meta.Cover != filepath.Join(dir, "01.cover.webp") {
+		t.Fatalf("pochette : %q", got.Meta.Cover)
+	}
+	cover := got.Meta.Cover
+	got.Meta.Cover = ""
 	if got.Meta != want || got.Duration != 181.5 {
 		t.Fatalf("informations du morceau : %+v %v", got.Meta, got.Duration)
 	}
@@ -273,11 +290,14 @@ func TestFetchAndConvertWithFakeProcess(t *testing.T) {
 	}
 	dst := filepath.Join(dir, "01.wav")
 	var conv []float64
-	if err := x.Convert(context.Background(), src, dst, formats[0], Meta{Title: "t"}, 2, func(p float64) { conv = append(conv, p) }); err != nil {
+	if err := x.Convert(context.Background(), src, dst, formats[0], Meta{Title: "t", Cover: cover}, 2, func(p float64) { conv = append(conv, p) }); err != nil {
 		t.Fatal(err)
 	}
-	if b, err := os.ReadFile(dst); err != nil || !bytes.Contains(b, []byte("id3 ")) {
-		t.Fatalf("WAV étiqueté : %v", err)
+	if b, err := os.ReadFile(dst); err != nil || !bytes.Contains(b, []byte("id3 ")) || !bytes.Contains(b, []byte("APIC\x00\x00\x00\x15\x00\x00\x00image/jpeg\x00\x03\x00\xFF\xD8\xFFjpeg")) {
+		t.Fatalf("WAV étiqueté avec pochette : %v", err)
+	}
+	if left, _ := filepath.Glob(filepath.Join(dir, "01.cover*")); len(left) != 0 {
+		t.Fatalf("fichiers de pochette supprimés : %v", left)
 	}
 	if len(conv) != 1 || conv[0] != 0.5 {
 		t.Fatalf("progression conversion : %v", conv)
@@ -348,8 +368,8 @@ func TestFormats(t *testing.T) {
 }
 
 func TestParseMeta(t *testing.T) {
-	m, d := ParseMeta([]byte(`{"title":"Artiste - Chanson (Official Video)","track":"Chanson","artists":["A","B"],"channel":"Chaîne","release_date":"19990101","duration":"200","webpage_url":"https://www.youtube.com/watch?v=dQw4w9WgXcQ"}`))
-	if m.Title != "Chanson" || m.Artist != "A, B" || m.Year != "1999" || d != 200 || m.Comment != "https://www.youtube.com/watch?v=dQw4w9WgXcQ" {
+	m, d := ParseMeta([]byte(`{"title":"Artiste - Chanson (Official Video)","track":"Chanson","track_number":4,"album":"Disque","artists":["A","B"],"channel":"Chaîne","release_date":"19990101","duration":"200","webpage_url":"https://www.youtube.com/watch?v=dQw4w9WgXcQ"}`))
+	if m.Title != "Chanson" || m.Artist != "A, B" || m.Album != "Disque" || m.Track != "4" || m.Year != "1999" || d != 200 || m.Comment != "https://www.youtube.com/watch?v=dQw4w9WgXcQ" {
 		t.Fatalf("YouTube Music : %+v %v", m, d)
 	}
 	m, _ = ParseMeta([]byte(`{"title":"x","webpage_url":"https://evil.tld/","upload_date":"NA","uploader":"` + strings.Repeat("é", 300) + `"}`))
@@ -411,7 +431,7 @@ func TestAppendID3(t *testing.T) {
 	for _, dataLen := range []int{100, 101} { // taille impaire : octet de bourrage
 		p := tinyWAV(t, dataLen)
 		m := Meta{Title: "Dub échelle ☮", Artist: "Sélecta B", Album: "Set", Genre: "Dub", Year: "2024", Track: "3", Comment: "https://soundcloud.com/a/b"}
-		if err := AppendID3(p, m); err != nil {
+		if err := AppendID3(p, m, []byte("\xFF\xD8img")); err != nil {
 			t.Fatal(err)
 		}
 		c := riffChunks(t, p)
@@ -451,13 +471,37 @@ func TestAppendID3(t *testing.T) {
 		if string(frames["COMM"]) != "\x00fra\x00https://soundcloud.com/a/b" {
 			t.Errorf("COMM : %q", frames["COMM"])
 		}
+		if string(frames["APIC"]) != "\x00image/jpeg\x00\x03\x00\xFF\xD8img" {
+			t.Errorf("APIC : %q", frames["APIC"])
+		}
 	}
-	if err := AppendID3(tinyWAV(t, 10), Meta{}); err != nil {
+	if err := AppendID3(tinyWAV(t, 10), Meta{}, nil); err != nil {
 		t.Fatal("sans métadonnées : rien à faire")
 	}
 	notWav := filepath.Join(t.TempDir(), "x.wav")
 	os.WriteFile(notWav, []byte("pas un wav, pas du tout"), 0o600)
-	if err := AppendID3(notWav, Meta{Title: "x"}); err == nil {
+	if err := AppendID3(notWav, Meta{Title: "x"}, nil); err == nil {
 		t.Fatal("fichier non WAV refusé")
+	}
+}
+
+// Pochette inutilisable : le WAV est produit quand même, sans pochette.
+func TestConvertWithoutUsableCover(t *testing.T) {
+	x := fake(t, "cover-fail")
+	dir := t.TempDir()
+	src := filepath.Join(dir, "01.src.webm")
+	os.WriteFile(src, []byte("audio"), 0o600)
+	cover := filepath.Join(dir, "01.cover.png")
+	os.WriteFile(cover, []byte("png"), 0o600)
+	dst := filepath.Join(dir, "01.wav")
+	if err := x.Convert(context.Background(), src, dst, formats[0], Meta{Title: "t", Cover: cover}, 1, nil); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(dst)
+	if !bytes.Contains(b, []byte("TIT2")) || bytes.Contains(b, []byte("APIC")) {
+		t.Fatal("étiquette sans pochette")
+	}
+	if _, err := os.Stat(cover); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("pochette d'origine supprimée")
 	}
 }
