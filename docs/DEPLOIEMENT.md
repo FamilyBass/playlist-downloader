@@ -6,11 +6,11 @@ Family Downloader s'installe **à côté de Family Planning**, sur le même Pi, 
 
 - Family Planning installé et fonctionnel (voir son `docs/DEPLOIEMENT.md`).
 - De préférence un **OS 64 bits** (Raspberry Pi OS Lite 64 bits) : `deno`, nécessaire à YouTube, n'existe pas en ARM 32 bits.
-- Idéalement un **disque USB** pour les WAV (≈ 10 Mo par minute de musique) afin d'épargner la carte microSD (§6).
+- Les WAV finissent **sur l'ordinateur ou le téléphone de l'utilisateur**. Le Pi ne garde qu'une copie temporaire, le temps de convertir puis de servir le fichier (supprimée 30 min après la fin, 2 Go maximum par tâche). C'est inévitable : un navigateur ne peut pas récupérer lui-même l'audio de YouTube ou SoundCloud. Un **disque USB** pour ce tampon est facultatif ; il épargne la carte microSD si l'outil sert souvent (§6).
 
 ### 1.1 Partager la session de Family Planning
 
-Le téléchargeur réutilise la connexion du planning : le cookie de session doit être posé sur le domaine commun.
+Le téléchargeur réutilise la connexion du planning. Par défaut, le navigateur n'envoie le cookie de session du planning qu'à l'adresse exacte du planning : `dl.familybass.com` ne le reçoit pas et ne sait donc pas qui est connecté. `FAMILY_PLANNING_COOKIE_DOMAIN=.familybass.com` demande au navigateur de l'envoyer aussi aux autres sous-domaines de `familybass.com`, dont le téléchargeur. Une seule connexion suffit alors pour les deux applications.
 
 1. Déployer une version de Family Planning qui contient la session partageable (commit `feat(auth): session partageable avec le téléchargeur`), donc une release publiée **après** ce commit.
 2. Dans `/etc/family-planning/env`, ajouter :
