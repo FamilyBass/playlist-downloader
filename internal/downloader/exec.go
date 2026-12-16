@@ -90,29 +90,41 @@ func (x *Exec) FetchArgs(url, dir, base string, maxDuration time.Duration) []str
 		"--progress", "--newline",
 		"--progress-template", "download:PROG %(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.total_bytes_estimate)s",
 		"--print", "after_move:FILE %(filepath)s",
+		"--print", "after_move:META %(.{title,track,artist,artists,creator,uploader,channel,album,genre,genres,release_year,release_date,upload_date,duration,webpage_url})j",
 		"-o", out,
 		"--", url,
 	)
 }
 
 // ConvertArgs : conversion en WAV PCM stéréo, un seul thread (Pi 3 partagé).
+// Les étiquettes deviennent des champs RIFF INFO (INAM, IART, IPRD, IGNR,
+// ICRD, IPRT, ICMT), lus notamment par l'Explorateur Windows ; l'étiquette
+// ID3 pour les logiciels de DJ est ajoutée ensuite (AppendID3).
 func (x *Exec) ConvertArgs(src, dst string, f Format, m Meta) []string {
-	return []string{
+	args := []string{
 		"-nostdin", "-hide_banner", "-loglevel", "error", "-nostats",
 		"-y",
 		"-i", "file:" + src,
 		"-map", "0:a:0", "-vn", "-sn", "-dn",
 		"-map_metadata", "-1",
-		"-metadata", "title=" + oneLine(m.Title),
-		"-metadata", "artist=" + oneLine(m.Artist),
+	}
+	for _, kv := range [][2]string{
+		{"title", m.Title}, {"artist", m.Artist}, {"album", m.Album}, {"genre", m.Genre},
+		{"date", m.Year}, {"track", m.Track}, {"comment", m.Comment},
+	} {
+		if v := oneLine(kv[1]); v != "" {
+			args = append(args, "-metadata", kv[0]+"="+v)
+		}
+	}
+	return append(args,
 		"-ac", "2",
 		"-ar", strconv.Itoa(f.SampleRate),
 		"-c:a", f.Codec,
 		"-threads", "1",
 		"-progress", "pipe:1",
 		"-f", "wav",
-		"file:" + dst,
-	}
+		"file:"+dst,
+	)
 }
 
 func (x *Exec) Inspect(ctx context.Context, url string, maxEntries int) (*Inspection, error) {
@@ -136,10 +148,11 @@ func (x *Exec) Inspect(ctx context.Context, url string, maxEntries int) (*Inspec
 	return ins, nil
 }
 
-func (x *Exec) Fetch(ctx context.Context, url, dir, base string, maxDuration time.Duration, progress func(float64)) (string, error) {
+func (x *Exec) Fetch(ctx context.Context, url, dir, base string, maxDuration time.Duration, progress func(float64)) (Fetched, error) {
 	ctx, cancel := context.WithTimeout(ctx, x.timeout(x.FetchTimeout, 20*time.Minute))
 	defer cancel()
 	var file string
+	var info Fetched
 	var other []string
 	stderr, err := run(ctx, x.YtDlp, x.FetchArgs(url, dir, base, maxDuration), func(r io.Reader) error {
 		sc := bufio.NewScanner(r)
@@ -153,6 +166,8 @@ func (x *Exec) Fetch(ctx context.Context, url, dir, base string, maxDuration tim
 				}
 			case strings.HasPrefix(line, "FILE "):
 				file = strings.TrimSpace(strings.TrimPrefix(line, "FILE "))
+			case strings.HasPrefix(line, "META "):
+				info.Meta, info.Duration = ParseMeta([]byte(strings.TrimPrefix(line, "META ")))
 			default:
 				if len(other) < 20 {
 					other = append(other, line)
@@ -162,27 +177,37 @@ func (x *Exec) Fetch(ctx context.Context, url, dir, base string, maxDuration tim
 		return sc.Err()
 	})
 	if err != nil {
-		return "", classify(ctx, err, stderr)
+		return Fetched{}, classify(ctx, err, stderr)
 	}
 	if file == "" {
 		// yt-dlp a terminé sans fichier : filtre de durée, direct ou taille max.
-		return "", &UserError{
+		return Fetched{}, &UserError{
 			Msg:    "Morceau ignoré : trop long, en direct ou trop volumineux",
 			Detail: strings.Join(other, " | ") + " " + stderr,
 		}
 	}
-	// Le fichier doit être dans le dossier de la tâche.
-	rel, err := filepath.Rel(dir, file)
+	// Le fichier doit être dans le dossier de la tâche (yt-dlp renvoie un
+	// chemin absolu, le dossier de travail peut être relatif).
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return Fetched{}, err
+	}
+	absFile, err := filepath.Abs(file)
+	if err != nil {
+		return Fetched{}, err
+	}
+	rel, err := filepath.Rel(absDir, absFile)
 	if err != nil || rel == "." || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
-		return "", &UserError{Msg: "Échec du téléchargement", Detail: "chemin inattendu : " + file}
+		return Fetched{}, &UserError{Msg: "Échec du téléchargement", Detail: "chemin inattendu : " + file}
 	}
 	if st, err := os.Stat(file); err != nil || !st.Mode().IsRegular() {
-		return "", &UserError{Msg: "Échec du téléchargement", Detail: "fichier absent : " + file}
+		return Fetched{}, &UserError{Msg: "Échec du téléchargement", Detail: "fichier absent : " + file}
 	}
 	if progress != nil {
 		progress(1)
 	}
-	return file, nil
+	info.Path = file
+	return info, nil
 }
 
 func (x *Exec) Convert(ctx context.Context, src, dst string, f Format, m Meta, duration float64, progress func(float64)) error {
@@ -207,6 +232,10 @@ func (x *Exec) Convert(ctx context.Context, src, dst string, f Format, m Meta, d
 			return classify(ctx, err, stderr)
 		}
 		return &UserError{Msg: "Échec de la conversion en WAV", Detail: err.Error() + " : " + stderr}
+	}
+	if err := AppendID3(dst, m); err != nil {
+		// Le WAV reste utilisable (étiquettes RIFF INFO déjà écrites).
+		log.Printf("étiquette ID3 de %s : %v", filepath.Base(dst), err)
 	}
 	return nil
 }

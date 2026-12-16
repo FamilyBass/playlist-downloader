@@ -59,15 +59,24 @@ func FormatByID(id string) (Format, bool) {
 	return Format{}, false
 }
 
-// Meta : métadonnées écrites dans le WAV.
+// Meta : métadonnées écrites dans le WAV (étiquettes RIFF INFO et ID3).
+// Champs vides = inconnus (non écrits).
 type Meta struct {
-	Title, Artist string
+	Title, Artist, Album, Genre, Year, Track, Comment string
+}
+
+// Fetched : piste audio téléchargée et informations complètes du morceau
+// (l'analyse rapide d'une playlist SoundCloud ne donne pas les titres).
+type Fetched struct {
+	Path     string
+	Meta     Meta
+	Duration float64 // secondes, 0 = inconnue
 }
 
 // Tool : opérations externes. progress reçoit une fraction entre 0 et 1.
 type Tool interface {
 	Inspect(ctx context.Context, url string, maxEntries int) (*Inspection, error)
-	Fetch(ctx context.Context, url, dir, base string, maxDuration time.Duration, progress func(float64)) (string, error)
+	Fetch(ctx context.Context, url, dir, base string, maxDuration time.Duration, progress func(float64)) (Fetched, error)
 	Convert(ctx context.Context, src, dst string, f Format, m Meta, duration float64, progress func(float64)) error
 }
 

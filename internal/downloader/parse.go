@@ -217,7 +217,108 @@ func toEntry(ri rawInfo, idx int) Entry {
 	if e.URL == "" && e.Unavailable == "" && (ri.URL != "" || ri.WebpageURL != "") {
 		e.Unavailable = "adresse du morceau non reconnue"
 	}
+	// L'analyse rapide d'une playlist SoundCloud ne donne que l'adresse des
+	// morceaux : titre provisoire tiré de l'adresse (soundcloud.com/artiste/
+	// nom-du-morceau), remplacé par le vrai titre au téléchargement.
+	if e.Title == "Sans titre" {
+		if title, artist := soundCloudSlug(e.URL); title != "" {
+			e.Title = title
+			if e.Artist == "" {
+				e.Artist = artist
+			}
+		}
+	}
 	return e
+}
+
+// soundCloudSlug : titre et artiste lisibles tirés d'une adresse
+// https://soundcloud.com/<artiste>/<morceau>.
+func soundCloudSlug(u string) (title, artist string) {
+	rest, ok := strings.CutPrefix(u, "https://soundcloud.com/")
+	if !ok {
+		return "", ""
+	}
+	rest, _, _ = strings.Cut(rest, "?")
+	parts := strings.Split(rest, "/")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return "", ""
+	}
+	pretty := func(s string) string {
+		s = oneLine(strings.NewReplacer("-", " ", "_", " ").Replace(s))
+		if s == "" {
+			return ""
+		}
+		return strings.ToUpper(s[:1]) + s[1:]
+	}
+	return pretty(parts[1]), pretty(parts[0])
+}
+
+type rawMeta struct {
+	Title       flexString  `json:"title"`
+	Track       flexString  `json:"track"`
+	Artist      flexString  `json:"artist"`
+	Artists     flexStrings `json:"artists"`
+	Creator     flexString  `json:"creator"`
+	Uploader    flexString  `json:"uploader"`
+	Channel     flexString  `json:"channel"`
+	Album       flexString  `json:"album"`
+	Genre       flexString  `json:"genre"`
+	Genres      flexStrings `json:"genres"`
+	ReleaseYear flexString  `json:"release_year"`
+	ReleaseDate flexString  `json:"release_date"`
+	UploadDate  flexString  `json:"upload_date"`
+	Duration    flexFloat   `json:"duration"`
+	WebpageURL  flexString  `json:"webpage_url"`
+}
+
+var yearPattern = regexp.MustCompile(`^(19|20)\d\d`)
+
+// ParseMeta lit les informations complètes d'un morceau imprimées par yt-dlp
+// au téléchargement (JSON sur une ligne). Données externes : tout est borné.
+func ParseMeta(data []byte) (Meta, float64) {
+	var r rawMeta
+	if json.Unmarshal(bytes.TrimSpace(data), &r) != nil {
+		return Meta{}, 0
+	}
+	clip := func(s string, n int) string {
+		s = oneLine(s)
+		if len(s) > n {
+			s = strings.ToValidUTF8(s[:n], "")
+		}
+		return s
+	}
+	first := func(vals ...string) string {
+		for _, v := range vals {
+			if v = oneLine(v); v != "" {
+				return v
+			}
+		}
+		return ""
+	}
+	title := string(r.Title)
+	if oneLine(string(r.Track)) != "" && (oneLine(string(r.Artist)) != "" || len(r.Artists) > 0) {
+		title = string(r.Track) // titre du morceau sans « (Official Video) » (YouTube Music)
+	}
+	m := Meta{
+		Title:  clip(title, 200),
+		Artist: clip(first(string(r.Artist), strings.Join(r.Artists, ", "), string(r.Creator), string(r.Uploader), string(r.Channel)), 200),
+		Album:  clip(string(r.Album), 200),
+		Genre:  clip(first(string(r.Genre), strings.Join(r.Genres, ", ")), 100),
+	}
+	for _, d := range []flexString{r.ReleaseYear, r.ReleaseDate, r.UploadDate} {
+		if y := yearPattern.FindString(string(d)); y != "" {
+			m.Year = y
+			break
+		}
+	}
+	if u, _, err := validate.EntryURL(string(r.WebpageURL)); err == nil {
+		m.Comment = u
+	}
+	d := float64(r.Duration)
+	if d < 0 {
+		d = 0
+	}
+	return m, d
 }
 
 // pickThumbnail choisit une petite miniature (≥ 120 px de large si possible).

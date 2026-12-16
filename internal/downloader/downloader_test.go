@@ -1,7 +1,9 @@
 package downloader
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
@@ -10,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf16"
+	"unicode/utf8"
 )
 
 // Le binaire de test sert lui-même de faux yt-dlp / ffmpeg (variable
@@ -38,7 +42,7 @@ func fakeTool(mode string, args []string) int {
 			return 1
 		}
 		dst := strings.TrimPrefix(args[len(args)-1], "file:")
-		os.WriteFile(dst, []byte("RIFF....WAVEfmt "), 0o600)
+		os.WriteFile(dst, []byte("RIFF\x04\x00\x00\x00WAVE"), 0o600)
 		fmt.Println("out_time_us=1000000")
 		fmt.Println("progress=end")
 		return 0
@@ -70,6 +74,7 @@ func fakeTool(mode string, args []string) int {
 		fmt.Println("PROG 50 NA 100")
 		fmt.Println("PROG 100 100 NA")
 		fmt.Println("FILE " + path)
+		fmt.Println(`META {"title":"Dub échelle","uploader":"Sélecta B","genres":["Dub","Roots"],"upload_date":"20240102","duration":181.5,"webpage_url":"https://soundcloud.com/selecta-b/dub-echelle"}`)
 		return 0
 	}
 }
@@ -109,11 +114,12 @@ func TestArgsNeverLetURLBeAnOption(t *testing.T) {
 	if got := argAfter(x.FetchArgs(url, "/w", "01", 20*time.Minute), "--match-filter"); got != "!is_live & duration <=? 1200" {
 		t.Errorf("--match-filter : %q", got)
 	}
-	conv := x.ConvertArgs("/w/01.src.webm", "/w/01.wav", formats[0], Meta{Title: "a\nb", Artist: "c"})
+	conv := x.ConvertArgs("/w/01.src.webm", "/w/01.wav", formats[0], Meta{Title: "a\nb", Artist: "c", Album: "Set", Track: "3"})
 	if argAfter(conv, "-i") != "file:/w/01.src.webm" || conv[len(conv)-1] != "file:/w/01.wav" {
 		t.Errorf("ffmpeg : chemins mal passés : %v", conv)
 	}
-	if !slices.Contains(conv, "title=a b") || argAfter(conv, "-threads") != "1" {
+	if !slices.Contains(conv, "title=a b") || !slices.Contains(conv, "album=Set") || !slices.Contains(conv, "track=3") ||
+		slices.Contains(conv, "genre=") || argAfter(conv, "-threads") != "1" {
 		t.Errorf("ffmpeg : métadonnées ou threads : %v", conv)
 	}
 }
@@ -181,7 +187,8 @@ func TestParseSoundCloud(t *testing.T) {
 	if ins.Entries[0].URL != "https://api.soundcloud.com/tracks/1001" || ins.Entries[0].Artist != "Artiste SC" || ins.Entries[0].Thumbnail == "" {
 		t.Errorf("entrée SC 1 : %+v", ins.Entries[0])
 	}
-	if ins.Entries[1].URL != "https://soundcloud.com/artiste/morceau-2" || ins.Entries[1].Title != "Sans titre" {
+	// Sans titre dans l'analyse rapide : titre provisoire tiré de l'adresse.
+	if ins.Entries[1].URL != "https://soundcloud.com/artiste/morceau-2" || ins.Entries[1].Title != "Morceau 2" || ins.Entries[1].Artist != "Artiste" {
 		t.Errorf("entrée SC 2 : %+v", ins.Entries[1])
 	}
 }
@@ -249,9 +256,14 @@ func TestFetchAndConvertWithFakeProcess(t *testing.T) {
 	x := fake(t, "ok")
 	dir := t.TempDir()
 	var steps []float64
-	src, err := x.Fetch(context.Background(), "https://www.youtube.com/watch?v=dQw4w9WgXcQ", dir, "01", 20*time.Minute, func(p float64) { steps = append(steps, p) })
+	got, err := x.Fetch(context.Background(), "https://www.youtube.com/watch?v=dQw4w9WgXcQ", dir, "01", 20*time.Minute, func(p float64) { steps = append(steps, p) })
 	if err != nil {
 		t.Fatal(err)
+	}
+	src := got.Path
+	want := Meta{Title: "Dub échelle", Artist: "Sélecta B", Genre: "Dub, Roots", Year: "2024", Comment: "https://soundcloud.com/selecta-b/dub-echelle"}
+	if got.Meta != want || got.Duration != 181.5 {
+		t.Fatalf("informations du morceau : %+v %v", got.Meta, got.Duration)
 	}
 	if filepath.Dir(src) != dir || !strings.HasSuffix(src, "01.src.webm") {
 		t.Fatalf("fichier source : %s", src)
@@ -264,8 +276,8 @@ func TestFetchAndConvertWithFakeProcess(t *testing.T) {
 	if err := x.Convert(context.Background(), src, dst, formats[0], Meta{Title: "t"}, 2, func(p float64) { conv = append(conv, p) }); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(dst); err != nil {
-		t.Fatal(err)
+	if b, err := os.ReadFile(dst); err != nil || !bytes.Contains(b, []byte("id3 ")) {
+		t.Fatalf("WAV étiqueté : %v", err)
 	}
 	if len(conv) != 1 || conv[0] != 0.5 {
 		t.Fatalf("progression conversion : %v", conv)
@@ -332,5 +344,120 @@ func TestFormats(t *testing.T) {
 	}
 	if _, ok := FormatByID("mp3"); ok {
 		t.Fatal("format inconnu refusé")
+	}
+}
+
+func TestParseMeta(t *testing.T) {
+	m, d := ParseMeta([]byte(`{"title":"Artiste - Chanson (Official Video)","track":"Chanson","artists":["A","B"],"channel":"Chaîne","release_date":"19990101","duration":"200","webpage_url":"https://www.youtube.com/watch?v=dQw4w9WgXcQ"}`))
+	if m.Title != "Chanson" || m.Artist != "A, B" || m.Year != "1999" || d != 200 || m.Comment != "https://www.youtube.com/watch?v=dQw4w9WgXcQ" {
+		t.Fatalf("YouTube Music : %+v %v", m, d)
+	}
+	m, _ = ParseMeta([]byte(`{"title":"x","webpage_url":"https://evil.tld/","upload_date":"NA","uploader":"` + strings.Repeat("é", 300) + `"}`))
+	if m.Comment != "" || m.Year != "" || len(m.Artist) > 200 || !utf8.ValidString(m.Artist) {
+		t.Fatalf("valeurs externes bornées : %+v", m)
+	}
+	if m, _ := ParseMeta([]byte("NA")); m != (Meta{}) {
+		t.Fatal("sortie illisible ignorée")
+	}
+}
+
+func TestSoundCloudSlug(t *testing.T) {
+	for in, want := range map[string][2]string{
+		"https://soundcloud.com/dj-a/mon_super-dub":    {"Mon super dub", "Dj a"},
+		"https://soundcloud.com/dj-a/sets/la-playlist": {"", ""},
+		"https://api.soundcloud.com/tracks/123":        {"", ""},
+	} {
+		if title, artist := soundCloudSlug(in); title != want[0] || artist != want[1] {
+			t.Errorf("%s : %q %q", in, title, artist)
+		}
+	}
+}
+
+// tinyWAV : en-tête RIFF + bloc fmt + bloc data.
+func tinyWAV(t *testing.T, dataLen int) string {
+	t.Helper()
+	var b bytes.Buffer
+	b.WriteString("RIFF")
+	binary.Write(&b, binary.LittleEndian, uint32(4+8+16+8+dataLen))
+	b.WriteString("WAVEfmt ")
+	for _, v := range []any{uint32(16), uint16(1), uint16(2), uint32(44100), uint32(176400), uint16(4), uint16(16)} {
+		binary.Write(&b, binary.LittleEndian, v)
+	}
+	b.WriteString("data")
+	binary.Write(&b, binary.LittleEndian, uint32(dataLen))
+	b.Write(make([]byte, dataLen))
+	p := filepath.Join(t.TempDir(), "t.wav")
+	os.WriteFile(p, b.Bytes(), 0o600)
+	return p
+}
+
+// riffChunks lit les blocs d'un WAV en vérifiant la taille RIFF déclarée.
+func riffChunks(t *testing.T, path string) map[string][]byte {
+	t.Helper()
+	b, _ := os.ReadFile(path)
+	if string(b[:4]) != "RIFF" || int(binary.LittleEndian.Uint32(b[4:8])) != len(b)-8 {
+		t.Fatalf("taille RIFF incohérente : %d pour %d octets", binary.LittleEndian.Uint32(b[4:8]), len(b))
+	}
+	out := map[string][]byte{}
+	for i := 12; i+8 <= len(b); {
+		id, n := string(b[i:i+4]), int(binary.LittleEndian.Uint32(b[i+4:i+8]))
+		out[id] = b[i+8 : i+8+n]
+		i += 8 + n + n%2
+	}
+	return out
+}
+
+func TestAppendID3(t *testing.T) {
+	for _, dataLen := range []int{100, 101} { // taille impaire : octet de bourrage
+		p := tinyWAV(t, dataLen)
+		m := Meta{Title: "Dub échelle ☮", Artist: "Sélecta B", Album: "Set", Genre: "Dub", Year: "2024", Track: "3", Comment: "https://soundcloud.com/a/b"}
+		if err := AppendID3(p, m); err != nil {
+			t.Fatal(err)
+		}
+		c := riffChunks(t, p)
+		if len(c["data"]) != dataLen || len(c["fmt "]) != 16 {
+			t.Fatal("blocs audio intacts")
+		}
+		tag := c["id3 "]
+		if !bytes.HasPrefix(tag, []byte("ID3\x03\x00\x00")) {
+			t.Fatalf("étiquette ID3v2.3 attendue : %q", tag[:min(10, len(tag))])
+		}
+		size := int(tag[6])<<21 | int(tag[7])<<14 | int(tag[8])<<7 | int(tag[9])
+		if size != len(tag)-10 {
+			t.Fatalf("taille ID3 : %d pour %d", size, len(tag)-10)
+		}
+		frames := map[string][]byte{}
+		for i := 10; i+10 <= len(tag); {
+			n := int(binary.BigEndian.Uint32(tag[i+4 : i+8]))
+			frames[string(tag[i:i+4])] = tag[i+10 : i+10+n]
+			i += 10 + n
+		}
+		// Titre hors Latin-1 : UTF-16 avec BOM.
+		utf := []byte{1, 0xFF, 0xFE}
+		for _, u := range utf16.Encode([]rune(m.Title)) {
+			utf = append(utf, byte(u), byte(u>>8))
+		}
+		if !bytes.Equal(frames["TIT2"], utf) {
+			t.Errorf("TIT2 : %v", frames["TIT2"])
+		}
+		if !bytes.Equal(frames["TPE1"], []byte("\x00S\xe9lecta B")) {
+			t.Errorf("TPE1 en Latin-1 : %q", frames["TPE1"])
+		}
+		for id, want := range map[string]string{"TALB": "Set", "TCON": "Dub", "TYER": "2024", "TRCK": "3"} {
+			if string(frames[id]) != "\x00"+want {
+				t.Errorf("%s : %q", id, frames[id])
+			}
+		}
+		if string(frames["COMM"]) != "\x00fra\x00https://soundcloud.com/a/b" {
+			t.Errorf("COMM : %q", frames["COMM"])
+		}
+	}
+	if err := AppendID3(tinyWAV(t, 10), Meta{}); err != nil {
+		t.Fatal("sans métadonnées : rien à faire")
+	}
+	notWav := filepath.Join(t.TempDir(), "x.wav")
+	os.WriteFile(notWav, []byte("pas un wav, pas du tout"), 0o600)
+	if err := AppendID3(notWav, Meta{Title: "x"}); err == nil {
+		t.Fatal("fichier non WAV refusé")
 	}
 }

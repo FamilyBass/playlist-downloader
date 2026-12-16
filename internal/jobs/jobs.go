@@ -108,6 +108,7 @@ type Job struct {
 	id         string
 	owner      int64
 	title      string
+	album      string // titre de la playlist (étiquette album), vide pour un titre seul
 	format     downloader.Format
 	state      string
 	createdAt  time.Time
@@ -369,6 +370,9 @@ func (m *Manager) Create(userID int64, inspectionID string, items []int, formatI
 		ctx: ctx, cancel: cancel, changed: make(chan struct{}),
 		handoff: make(chan *Track), streamDone: make(chan struct{}),
 	}
+	if ins.data.IsPlaylist {
+		j.album = ins.data.Title
+	}
 	m.jobs[id] = j
 	m.pending = append(m.pending, j)
 	m.audit(userID, ins.host, len(tracks))
@@ -439,14 +443,36 @@ func (m *Manager) process(j *Job) {
 
 		base := fmt.Sprintf("%0*d", width, t.Index)
 		m.setState(j, t, TrackDownloading)
-		src, err := m.tool.Fetch(j.ctx, t.url, j.dir, base, m.cfg.MaxTrackDuration, m.progress(j, t))
+		got, err := m.tool.Fetch(j.ctx, t.url, j.dir, base, m.cfg.MaxTrackDuration, m.progress(j, t))
 		if err != nil {
 			m.trackError(j, t, err)
 			continue
 		}
-		m.setState(j, t, TrackConverting)
+		src, meta := got.Path, got.Meta
+		// Les informations complètes remplacent celles de l'analyse rapide
+		// (une playlist SoundCloud n'y donne que l'adresse des morceaux).
+		m.mu.Lock()
+		if meta.Title != "" {
+			t.Title = meta.Title
+		}
+		if meta.Artist != "" {
+			t.Artist = meta.Artist
+		}
+		if t.Duration <= 0 {
+			t.Duration = got.Duration
+		}
+		t.State, t.Progress = TrackConverting, 0
+		m.notifyLocked(j)
+		m.mu.Unlock()
+		meta.Title, meta.Artist = t.Title, t.Artist
+		if j.album != "" {
+			meta.Album, meta.Track = j.album, strconv.Itoa(t.Index)
+		}
+		if meta.Comment == "" {
+			meta.Comment = t.url
+		}
 		dst := filepath.Join(j.dir, base+".wav")
-		err = m.tool.Convert(j.ctx, src, dst, j.format, downloader.Meta{Title: t.Title, Artist: t.Artist}, t.Duration, m.progress(j, t))
+		err = m.tool.Convert(j.ctx, src, dst, j.format, meta, t.Duration, m.progress(j, t))
 		_ = os.Remove(src)
 		if err != nil {
 			_ = os.Remove(dst)

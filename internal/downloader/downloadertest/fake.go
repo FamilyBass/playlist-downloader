@@ -17,12 +17,21 @@ type Tool struct {
 	mu         sync.Mutex
 	Inspection *downloader.Inspection
 	InspectErr error
-	FailFetch  map[string]error // URL du morceau -> erreur
-	Size       int64            // taille des WAV produits (défaut 1000 octets)
-	Block      chan struct{}    // si non nil, Fetch attend sa fermeture (ou l'annulation)
-	Started    chan string      // si non nil, reçoit l'URL de chaque Fetch lancé
+	FailFetch  map[string]error           // URL du morceau -> erreur
+	FetchMeta  map[string]downloader.Meta // URL du morceau -> informations complètes
+	Size       int64                      // taille des WAV produits (défaut 1000 octets)
+	Block      chan struct{}              // si non nil, Fetch attend sa fermeture (ou l'annulation)
+	Started    chan string                // si non nil, reçoit l'URL de chaque Fetch lancé
 	fetched    []string
+	converted  []downloader.Meta
 	inspected  int
+}
+
+// Converted renvoie les métadonnées passées à chaque conversion.
+func (t *Tool) Converted() []downloader.Meta {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return append([]downloader.Meta(nil), t.converted...)
 }
 
 // Playlist construit une analyse de n morceaux YouTube de durée donnée.
@@ -61,10 +70,10 @@ func (t *Tool) Inspect(ctx context.Context, url string, maxEntries int) (*downlo
 	return &cp, nil
 }
 
-func (t *Tool) Fetch(ctx context.Context, url, dir, base string, maxDuration time.Duration, progress func(float64)) (string, error) {
+func (t *Tool) Fetch(ctx context.Context, url, dir, base string, maxDuration time.Duration, progress func(float64)) (downloader.Fetched, error) {
 	t.mu.Lock()
 	t.fetched = append(t.fetched, url)
-	block, started, fail := t.Block, t.Started, t.FailFetch[url]
+	block, started, fail, meta := t.Block, t.Started, t.FailFetch[url], t.FetchMeta[url]
 	t.mu.Unlock()
 	if started != nil {
 		select {
@@ -76,19 +85,19 @@ func (t *Tool) Fetch(ctx context.Context, url, dir, base string, maxDuration tim
 		select {
 		case <-block:
 		case <-ctx.Done():
-			return "", ctx.Err()
+			return downloader.Fetched{}, ctx.Err()
 		}
 	}
 	if fail != nil {
-		return "", fail
+		return downloader.Fetched{}, fail
 	}
 	path := filepath.Join(dir, base+".src.webm")
 	if err := os.WriteFile(path, []byte("audio"), 0o600); err != nil {
-		return "", err
+		return downloader.Fetched{}, err
 	}
 	progress(0.5)
 	progress(1)
-	return path, nil
+	return downloader.Fetched{Path: path, Meta: meta}, nil
 }
 
 func (t *Tool) Convert(ctx context.Context, src, dst string, f downloader.Format, m downloader.Meta, duration float64, progress func(float64)) error {
@@ -97,6 +106,7 @@ func (t *Tool) Convert(ctx context.Context, src, dst string, f downloader.Format
 	}
 	t.mu.Lock()
 	size := t.Size
+	t.converted = append(t.converted, m)
 	t.mu.Unlock()
 	if size <= 0 {
 		size = 1000

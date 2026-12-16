@@ -562,3 +562,31 @@ func TestInspectionsBoundedPerUser(t *testing.T) {
 		t.Fatal("seules les 3 dernières analyses sont gardées")
 	}
 }
+
+// Les informations complètes obtenues au téléchargement remplacent celles de
+// l'analyse rapide (titres absents d'une playlist SoundCloud) et deviennent
+// les étiquettes du WAV.
+func TestFetchedMetadata(t *testing.T) {
+	h := newHarness(t, nil)
+	e := h.tool.Inspection.Entries
+	h.tool.FetchMeta = map[string]downloader.Meta{
+		e[0].URL: {Title: "Vrai titre", Artist: "Vrai artiste", Genre: "Dub", Year: "2024", Comment: "https://soundcloud.com/a/b"},
+	}
+	id := h.create(alice, 1, 2).ID
+	names := h.drain(alice, id)
+	if len(names) != 2 || names[0] != "01 - Vrai artiste - Vrai titre.wav" || names[1] != "02 - Artiste - Titre 2.wav" {
+		t.Fatalf("noms : %v", names)
+	}
+	v := h.wait(alice, id, finished)
+	if v.Tracks[0].Title != "Vrai titre" || v.Tracks[0].Artist != "Vrai artiste" {
+		t.Fatalf("titre affiché mis à jour : %+v", v.Tracks[0])
+	}
+	conv := h.tool.Converted()
+	want := downloader.Meta{Title: "Vrai titre", Artist: "Vrai artiste", Album: "Ma playlist", Genre: "Dub", Year: "2024", Track: "1", Comment: "https://soundcloud.com/a/b"}
+	if len(conv) != 2 || conv[0] != want {
+		t.Fatalf("étiquettes : %+v", conv)
+	}
+	if conv[1].Album != "Ma playlist" || conv[1].Track != "2" || conv[1].Comment != e[1].URL {
+		t.Fatalf("sans informations complètes : adresse en commentaire : %+v", conv[1])
+	}
+}
