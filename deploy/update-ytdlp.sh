@@ -36,6 +36,8 @@ cd "$WORK"
 swap_in() {
   local new="$1" dest="$2" name="$3" out
   shift 3
+  # Chemin explicite : un nom seul serait cherché dans le PATH, pas ici.
+  case "$new" in /*) ;; *) new="$PWD/$new" ;; esac
   chmod 755 "$new"
   if ! out="$("$new" "$@" 2>&1)"; then
     echo "$out" | tail -n 5 >&2
