@@ -6,7 +6,7 @@ Family Downloader s'installe **à côté de Family Planning**, sur le même Pi, 
 
 - Family Planning installé et fonctionnel (voir son `docs/DEPLOIEMENT.md`).
 - De préférence un **OS 64 bits** (Raspberry Pi OS Lite 64 bits) : `deno`, nécessaire à YouTube, n'existe pas en ARM 32 bits.
-- Les WAV finissent **sur l'ordinateur ou le téléphone de l'utilisateur**. Le Pi ne garde qu'une copie temporaire, le temps de convertir puis de servir le fichier (supprimée 30 min après la fin, 2 Go maximum par tâche). C'est inévitable : un navigateur ne peut pas récupérer lui-même l'audio de YouTube ou SoundCloud. Un **disque USB** pour ce tampon est facultatif ; il épargne la carte microSD si l'outil sert souvent (§6).
+- Les WAV vont **directement sur l'ordinateur ou le téléphone de l'utilisateur** : rien n'est stocké sur le Pi. Chaque morceau est converti puis envoyé aussitôt au navigateur et supprimé ; la conversion n'a jamais plus d'un morceau d'avance. La carte SD ne contient donc que **deux morceaux au plus** à un instant donné (≈ 100 Mo pour des titres de 5 min), quelle que soit la taille de la playlist. Pas besoin de disque USB.
 
 ### 1.1 Partager la session de Family Planning
 
@@ -102,25 +102,7 @@ Le message apparaît dans l'IHM. Il faut alors fournir des cookies :
 
 SoundCloud ne demande rien.
 
-## 6. Dossier de travail sur un disque USB
-
-```bash
-sudo mkdir -p /mnt/usb/playlist-downloader
-sudo chown playlist-downloader: /mnt/usb/playlist-downloader && sudo chmod 700 /mnt/usb/playlist-downloader
-sudo sed -i 's|^FAMILY_DL_WORK_DIR=.*|FAMILY_DL_WORK_DIR=/mnt/usb/playlist-downloader|' /etc/playlist-downloader/env
-sudo systemctl edit playlist-downloader
-```
-
-Dans l'éditeur, ajouter (le service n'a le droit d'écrire que dans les dossiers listés) :
-
-```ini
-[Service]
-ReadWritePaths=/mnt/usb/playlist-downloader
-```
-
-Puis `sudo systemctl restart playlist-downloader`. Monter le disque par UUID dans `/etc/fstab` avec l'option `nofail`.
-
-## 7. Dépannage
+## 6. Dépannage
 
 | Symptôme | Piste |
 |---|---|
@@ -130,12 +112,14 @@ Puis `sudo systemctl restart playlist-downloader`. Monter le disque par UUID dan
 | « Origine de la requête refusée » | `FAMILY_DL_ALLOWED_ORIGIN` différente de l'adresse publique réelle |
 | « Outil indisponible sur le serveur » | `yt-dlp` ou `ffmpeg` absent : relancer `update-ytdlp.sh`, `apt install ffmpeg` |
 | « Aucun flux audio disponible » / erreurs 403 YouTube | Mettre à jour `yt-dlp` ; vérifier que `deno` est installé (`/opt/playlist-downloader/bin/deno --version`) |
-| « Espace disque insuffisant » | Libérer de la place ou utiliser un disque USB (§6) |
+| « Espace disque insuffisant » | La carte SD est presque pleine (il faut ≈ 2 morceaux + `FAMILY_DL_MIN_FREE_MB`) : libérer de la place |
+| Le téléchargement ne démarre pas | Le navigateur a bloqué le lancement automatique : bouton « Lancer le téléchargement » ; sinon autoriser les téléchargements pour le site |
+| « Téléchargement annulé » / archive incomplète | La connexion a été coupée pendant l'envoi (rien n'est gardé sur le Pi) : relancer le téléchargement |
 | Service tué (mémoire) | `journalctl -u playlist-downloader` ; `MemoryMax=512M` dans l'unité, réduire `FAMILY_DL_MAX_TRACKS` |
 
 Journal d'audit (qui a lancé quoi, conservé 30 jours) : `sudo ls /var/lib/playlist-downloader/audit/`.
 
-## 8. Désinstallation
+## 7. Désinstallation
 
 ```bash
 sudo systemctl disable --now playlist-downloader playlist-downloader-ytdlp.timer playlist-downloader-update.timer

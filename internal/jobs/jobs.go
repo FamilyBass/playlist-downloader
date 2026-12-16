@@ -1,6 +1,11 @@
 // Package jobs gère les analyses et les tâches de téléchargement : file
 // d'attente (une tâche à la fois), propriété par utilisateur, progression,
-// annulation, durée de vie des fichiers et nettoyage du dossier de travail.
+// annulation et nettoyage du dossier de travail.
+//
+// Les WAV ne sont pas stockés : chaque morceau converti est remis au
+// navigateur (Stream) puis supprimé aussitôt. La conversion n'a jamais plus
+// d'un morceau d'avance sur l'envoi, donc la carte SD contient au plus deux
+// morceaux à la fois, quelle que soit la taille de la playlist.
 // Tout est en mémoire : un redémarrage efface les tâches (c'est voulu).
 package jobs
 
@@ -10,6 +15,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"math"
 	"net/url"
@@ -30,11 +36,11 @@ type Config struct {
 	WorkDir          string
 	MaxTracks        int
 	MaxTrackDuration time.Duration
-	MaxJobBytes      int64
+	MaxJobBytes      int64 // volume total d'un téléchargement (envoyé, pas stocké)
 	MinFreeBytes     int64
 	MaxQueued        int           // tâches en attente (hors tâche en cours)
-	TTL              time.Duration // conservation des fichiers après la fin
-	AbandonAfter     time.Duration // annulation d'une tâche que plus personne ne suit
+	TTL              time.Duration // conservation du récapitulatif (sans fichiers) après la fin
+	AbandonAfter     time.Duration // annulation d'une tâche que plus personne ne suit ou ne récupère
 	InspectionTTL    time.Duration
 	MaxInspections   int // analyses simultanées (processus yt-dlp)
 }
@@ -57,14 +63,16 @@ var ErrNotFound = &Error{Status: 404, Msg: "tâche introuvable ou expirée"}
 const (
 	JobQueued    = "queued"
 	JobRunning   = "running"
-	JobDone      = "done"      // au moins un morceau converti
+	JobDone      = "done"      // au moins un morceau envoyé
 	JobFailed    = "failed"    // aucun morceau converti
-	JobCancelled = "cancelled" // annulée (fichiers supprimés)
+	JobCancelled = "cancelled" // annulée ou envoi interrompu (fichiers supprimés)
 
 	TrackPending     = "pending"
 	TrackDownloading = "downloading"
 	TrackConverting  = "converting"
-	TrackDone        = "done"
+	TrackReady       = "ready"   // converti, attend le navigateur
+	TrackSending     = "sending" // en cours d'envoi au navigateur
+	TrackDone        = "done"    // envoyé (et supprimé du serveur)
 	TrackError       = "error"
 	TrackSkipped     = "skipped"
 )
@@ -111,6 +119,13 @@ type Job struct {
 	lastSeen   time.Time
 	discard    bool // supprimer fichiers et tâche dès l'arrêt (annulation)
 	changed    chan struct{}
+
+	// Remise des morceaux convertis au navigateur (canal sans tampon : la
+	// conversion attend que l'envoi précédent ait commencé).
+	handoff      chan *Track
+	claimed      bool          // un navigateur reçoit les fichiers
+	waitingSince time.Time     // un morceau attend un navigateur depuis…
+	streamDone   chan struct{} // fermé à la fin de l'envoi
 }
 
 // View : instantané d'une tâche, renvoyé au client.
@@ -123,7 +138,9 @@ type View struct {
 	QueuePosition int        `json:"queue_position,omitempty"`
 	CreatedAt     time.Time  `json:"created_at"`
 	FinishedAt    *time.Time `json:"finished_at,omitempty"`
-	ExpiresAt     *time.Time `json:"expires_at,omitempty"`
+	Ready         bool       `json:"ready"`     // un morceau attend : le navigateur doit lancer le téléchargement
+	Streaming     bool       `json:"streaming"` // un navigateur reçoit les fichiers
+	Single        bool       `json:"single"`    // un seul morceau : WAV direct plutôt qu'un zip
 	Done          int        `json:"done"`
 	Failed        int        `json:"failed"`
 	TotalSize     int64      `json:"total_size"`
@@ -313,7 +330,7 @@ func (m *Manager) Create(userID int64, inspectionID string, items []int, formatI
 	}
 	seen := map[int]bool{}
 	var tracks []*Track
-	var estimated int64
+	var estimated, largest int64
 	for _, idx := range items {
 		e, ok := byIndex[idx]
 		if !ok || seen[idx] {
@@ -323,16 +340,19 @@ func (m *Manager) Create(userID int64, inspectionID string, items []int, formatI
 		if e.Unavailable != "" {
 			return nil, newErr(400, "Le morceau %d n'est pas téléchargeable (%s)", idx, e.Unavailable)
 		}
-		estimated += estimateBytes(e.Duration, f)
+		est := estimateBytes(e.Duration, f)
+		estimated += est
+		largest = max(largest, est)
 		tracks = append(tracks, &Track{Index: e.Index, Title: e.Title, Artist: e.Artist, Duration: e.Duration, State: TrackPending, url: e.URL})
 	}
 	slices.SortFunc(tracks, func(a, b *Track) int { return a.Index - b.Index }) // ordre de la playlist
 	if estimated > m.cfg.MaxJobBytes {
-		return nil, newErr(413, "Sélection trop volumineuse (≈ %s en WAV, maximum %s) : choisissez moins de morceaux",
+		return nil, newErr(413, "Sélection trop volumineuse (≈ %s en WAV, maximum %s par téléchargement) : choisissez moins de morceaux",
 			humanBytes(estimated), humanBytes(m.cfg.MaxJobBytes))
 	}
-	if free, err := m.freeSpace(m.cfg.WorkDir); err == nil && int64(min(free, math.MaxInt64)) < estimated+m.cfg.MinFreeBytes {
-		return nil, newErr(507, "Espace disque insuffisant sur le serveur pour cette sélection : réessayez plus tard ou choisissez moins de morceaux")
+	// Au plus deux morceaux sur le disque à la fois (un envoyé, un prêt).
+	if free, err := m.freeSpace(m.cfg.WorkDir); err == nil && int64(min(free, math.MaxInt64)) < 2*largest+m.cfg.MinFreeBytes {
+		return nil, newErr(507, "Espace disque insuffisant sur le serveur : réessayez plus tard")
 	}
 
 	id := newID()
@@ -347,6 +367,7 @@ func (m *Manager) Create(userID int64, inspectionID string, items []int, formatI
 		id: id, owner: userID, title: ins.data.Title, format: f, state: JobQueued,
 		createdAt: now, lastSeen: now, tracks: tracks, dir: dir,
 		ctx: ctx, cancel: cancel, changed: make(chan struct{}),
+		handoff: make(chan *Track), streamDone: make(chan struct{}),
 	}
 	m.jobs[id] = j
 	m.pending = append(m.pending, j)
@@ -449,10 +470,38 @@ func (m *Manager) process(j *Job) {
 			name = t.Artist + " - " + t.Title
 		}
 		m.mu.Lock()
-		t.State, t.Progress, t.path, t.Size = TrackDone, 1, dst, st.Size()
-		t.FileName = validate.FileName(base+" - "+name, 150) + ".wav"
+		t.State, t.Progress, t.path, t.Size = TrackReady, 0, dst, st.Size()
+		if len(j.tracks) == 1 {
+			t.FileName = validate.FileName(name, 150) + ".wav"
+		} else {
+			t.FileName = validate.FileName(base+" - "+name, 150) + ".wav"
+		}
+		if !j.claimed {
+			j.waitingSince = m.now()
+		}
 		m.notifyLocked(j)
 		m.mu.Unlock()
+
+		// Attend que le navigateur prenne ce morceau avant de convertir le
+		// suivant : jamais plus d'un morceau d'avance sur l'envoi.
+		select {
+		case j.handoff <- t:
+		case <-j.ctx.Done():
+		}
+	}
+	close(j.handoff)
+
+	m.mu.Lock()
+	claimed := j.claimed
+	m.mu.Unlock()
+	if claimed {
+		select { // laisse finir l'envoi du dernier morceau
+		case <-j.streamDone:
+		case <-j.ctx.Done():
+		}
+	}
+	if err := os.RemoveAll(j.dir); err != nil {
+		log.Printf("suppression de %s : %v", j.dir, err)
 	}
 
 	m.mu.Lock()
@@ -460,10 +509,11 @@ func (m *Manager) process(j *Job) {
 	m.running = nil
 	done := 0
 	for _, t := range j.tracks {
+		t.path = ""
 		switch t.State {
 		case TrackDone:
 			done++
-		case TrackPending, TrackDownloading, TrackConverting:
+		case TrackPending, TrackDownloading, TrackConverting, TrackReady, TrackSending:
 			t.State, t.Progress = TrackSkipped, 0
 		}
 	}
@@ -477,6 +527,7 @@ func (m *Manager) process(j *Job) {
 	default:
 		j.state = JobFailed
 	}
+	j.claimed, j.waitingSince = false, time.Time{}
 	if j.discard || j.state == JobCancelled {
 		m.removeLocked(j)
 	}
@@ -557,11 +608,15 @@ func (m *Manager) viewLocked(j *Job) *View {
 	}
 	if !j.finishedAt.IsZero() {
 		fin := j.finishedAt
-		exp := fin.Add(m.cfg.TTL)
-		v.FinishedAt, v.ExpiresAt = &fin, &exp
+		v.FinishedAt = &fin
 	}
+	v.Single = len(j.tracks) == 1
+	v.Streaming = j.claimed
 	for i, t := range j.tracks {
 		v.Tracks[i] = *t
+		if t.State == TrackReady && !j.claimed {
+			v.Ready = true
+		}
 		switch t.State {
 		case TrackDone:
 			v.Done++
@@ -621,58 +676,143 @@ func (m *Manager) List(userID int64) []*View {
 	return out
 }
 
-// File : fichier WAV prêt à servir.
+// File : morceau converti, prêt à être envoyé.
 type File struct {
 	Path string
 	Name string
+	Size int64
 }
 
-// TrackFile renvoie le WAV d'un morceau terminé.
-func (m *Manager) TrackFile(userID int64, admin bool, id string, index int) (File, error) {
+// Stream remet au navigateur les morceaux d'une tâche au fur et à mesure de
+// leur conversion. Chaque fichier est supprimé dès son envoi ; un envoi
+// interrompu (Close sans Complete) annule la tâche.
+type Stream struct {
+	m         *Manager
+	j         *Job
+	cur       *Track
+	completed bool
+	closed    bool
+	Name      string // nom de l'archive (ou du WAV si Single)
+	Single    bool   // un seul morceau : WAV direct plutôt qu'un zip
+}
+
+// OpenStream réserve l'envoi d'une tâche (un seul navigateur à la fois).
+func (m *Manager) OpenStream(userID int64, admin bool, id string) (*Stream, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	j, err := m.ownedLocked(userID, admin, id)
 	if err != nil {
-		return File{}, err
+		return nil, err
 	}
-	j.lastSeen = m.now()
-	for _, t := range j.tracks {
-		if t.Index == index {
-			if t.State != TrackDone || t.path == "" {
-				return File{}, newErr(409, "Ce morceau n'est pas (encore) disponible")
-			}
-			return File{Path: t.path, Name: t.FileName}, nil
-		}
+	switch {
+	case j.state == JobDone || j.state == JobFailed || j.state == JobCancelled:
+		return nil, newErr(410, "Ce téléchargement est terminé : les fichiers ne sont pas conservés sur le serveur, relancez-le si besoin")
+	case j.claimed:
+		return nil, newErr(409, "Le téléchargement est déjà en cours (dans un autre onglet ou un autre appareil)")
 	}
-	return File{}, newErr(404, "Morceau introuvable")
+	j.claimed, j.waitingSince, j.lastSeen = true, time.Time{}, m.now()
+	m.notifyLocked(j)
+	st := &Stream{m: m, j: j, Single: len(j.tracks) == 1, Name: validate.FileName(j.title, 100) + ".zip"}
+	if st.Single {
+		st.Name = ""
+	}
+	return st, nil
 }
 
-// ZipFiles renvoie les WAV d'une tâche terminée et le nom de l'archive.
-func (m *Manager) ZipFiles(userID int64, admin bool, id string) ([]File, string, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	j, err := m.ownedLocked(userID, admin, id)
-	if err != nil {
-		return nil, "", err
-	}
-	if j.state != JobDone {
-		return nil, "", newErr(409, "L'archive est disponible une fois le téléchargement terminé")
-	}
-	j.lastSeen = m.now()
-	var files []File
-	for _, t := range j.tracks {
-		if t.State == TrackDone && t.path != "" {
-			files = append(files, File{Path: t.path, Name: t.FileName})
+// ErrStreamAborted : tâche annulée ou client parti pendant l'attente.
+var ErrStreamAborted = errors.New("envoi interrompu")
+
+// Next attend le prochain morceau converti. io.EOF : plus aucun morceau.
+func (s *Stream) Next(ctx context.Context) (File, error) {
+	s.release()
+	select {
+	case t, ok := <-s.j.handoff:
+		// Une annulation ferme aussi le canal : ce n'est pas une fin normale.
+		if s.j.ctx.Err() != nil {
+			return File{}, ErrStreamAborted
 		}
+		if !ok {
+			return File{}, io.EOF
+		}
+		s.m.mu.Lock()
+		t.State, t.Progress = TrackSending, 0
+		s.m.notifyLocked(s.j)
+		s.m.mu.Unlock()
+		s.cur = t
+		if s.Single {
+			s.Name = t.FileName
+		}
+		return File{Path: t.path, Name: t.FileName, Size: t.Size}, nil
+	case <-ctx.Done():
+		return File{}, ErrStreamAborted
+	case <-s.j.ctx.Done():
+		return File{}, ErrStreamAborted
 	}
-	if len(files) == 0 {
-		return nil, "", newErr(409, "Aucun fichier disponible")
-	}
-	return files, validate.FileName(j.title, 100) + ".zip", nil
 }
 
-// Cancel annule une tâche (en attente ou en cours) ou supprime ses fichiers
-// si elle est terminée.
+// Progress signale l'avancement de l'envoi du morceau courant (octets).
+func (s *Stream) Progress(sent int64) {
+	if s.cur != nil && s.cur.Size > 0 {
+		s.m.progress(s.j, s.cur)(float64(sent) / float64(s.cur.Size))
+	}
+}
+
+// Sent marque le morceau courant comme envoyé et le supprime du disque.
+func (s *Stream) Sent() {
+	t := s.cur
+	if t == nil {
+		return
+	}
+	s.cur = nil
+	_ = os.Remove(t.path)
+	s.m.mu.Lock()
+	t.State, t.Progress, t.path = TrackDone, 1, ""
+	s.m.notifyLocked(s.j)
+	s.m.mu.Unlock()
+}
+
+// release supprime un morceau pris mais pas envoyé.
+func (s *Stream) release() {
+	if s.cur != nil {
+		_ = os.Remove(s.cur.path)
+		s.cur = nil
+	}
+}
+
+// Failures renvoie les morceaux en erreur (après io.EOF de Next).
+func (s *Stream) Failures() []Track {
+	s.m.mu.Lock()
+	defer s.m.mu.Unlock()
+	var out []Track
+	for _, t := range s.j.tracks {
+		if t.State == TrackError {
+			out = append(out, *t)
+		}
+	}
+	return out
+}
+
+// Complete indique que tout a été envoyé.
+func (s *Stream) Complete() { s.completed = true }
+
+// Close termine l'envoi. Sans Complete, la tâche est annulée.
+func (s *Stream) Close() {
+	if s.closed {
+		return
+	}
+	s.closed = true
+	s.release()
+	s.m.mu.Lock()
+	if !s.completed {
+		log.Printf("tâche %s : envoi interrompu, annulation", s.j.id[:8])
+		s.m.cancelLocked(s.j)
+	}
+	s.m.mu.Unlock()
+	close(s.j.streamDone)
+}
+
+// Cancel annule une tâche (en attente ou en cours) ou oublie son
+// récapitulatif si elle est terminée.
 func (m *Manager) Cancel(userID int64, admin bool, id string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -726,8 +866,15 @@ func (m *Manager) Sweep() {
 	for _, j := range m.jobs {
 		switch j.state {
 		case JobQueued, JobRunning:
-			if m.cfg.AbandonAfter > 0 && now.Sub(j.lastSeen) > m.cfg.AbandonAfter {
+			if j.claimed || m.cfg.AbandonAfter <= 0 {
+				continue // un navigateur reçoit les fichiers
+			}
+			switch {
+			case now.Sub(j.lastSeen) > m.cfg.AbandonAfter:
 				log.Printf("tâche %s abandonnée (plus suivie depuis %s) : annulation", j.id[:8], now.Sub(j.lastSeen).Round(time.Second))
+				m.cancelLocked(j)
+			case !j.waitingSince.IsZero() && now.Sub(j.waitingSince) > m.cfg.AbandonAfter:
+				log.Printf("tâche %s : téléchargement jamais lancé par le navigateur, annulation", j.id[:8])
 				m.cancelLocked(j)
 			}
 		default:

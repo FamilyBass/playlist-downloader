@@ -1,5 +1,6 @@
 // Package handlers expose l'API JSON (/api/...), le flux de progression (SSE),
-// les fichiers WAV et l'archive zip en streaming, et sert le frontend.
+// l'envoi des WAV au fil de la conversion (WAV seul ou zip en streaming) et
+// sert le frontend.
 package handlers
 
 import (
@@ -54,7 +55,6 @@ type Options struct {
 	WorkDir       string
 	MaxTracks     int
 	MaxTrackMin   int
-	JobTTLMin     int
 	AbandonMin    int
 	Tools         func() Tools
 	Static        fs.FS // nil dans les tests
@@ -99,8 +99,7 @@ func New(o Options) http.Handler {
 	mux.Handle("GET /api/jobs/{id}", protect(s.getJob))
 	mux.Handle("DELETE /api/jobs/{id}", protect(s.deleteJob))
 	mux.Handle("GET /api/jobs/{id}/events", protect(s.events))
-	mux.Handle("GET /api/jobs/{id}/files/{index}", protect(s.file))
-	mux.Handle("GET /api/jobs/{id}/zip", protect(s.zip))
+	mux.Handle("GET /api/jobs/{id}/download", protect(s.download))
 	if o.Static != nil {
 		mux.Handle("/", SPA(o.Static))
 	} else {
@@ -199,7 +198,6 @@ func (s *server) config(w http.ResponseWriter, r *http.Request) {
 		"login_url":         s.LoginURL,
 		"max_tracks":        s.MaxTracks,
 		"max_track_minutes": s.MaxTrackMin,
-		"job_ttl_minutes":   s.JobTTLMin,
 		"abandon_minutes":   s.AbandonMin,
 		"formats":           downloader.Formats(),
 	})
@@ -338,71 +336,132 @@ func (s *server) events(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *server) file(w http.ResponseWriter, r *http.Request) {
+// download envoie les morceaux au navigateur au fur et à mesure de leur
+// conversion : un WAV direct pour un seul morceau, sinon une archive zip
+// construite à la volée (sans compression : le WAV se compresse mal). Rien
+// n'est conservé sur le serveur : chaque WAV est supprimé dès son envoi, et
+// un envoi interrompu annule la tâche (il faut alors la relancer).
+func (s *server) download(w http.ResponseWriter, r *http.Request) {
 	u := auth.UserFrom(r.Context())
-	idx, err := strconv.Atoi(r.PathValue("index"))
-	if err != nil || idx <= 0 {
-		writeErr(w, http.StatusBadRequest, "numéro de morceau invalide")
-		return
-	}
-	f, err := s.Jobs.TrackFile(u.ID, u.IsAdmin(), r.PathValue("id"), idx)
+	st, err := s.Jobs.OpenStream(u.ID, u.IsAdmin(), r.PathValue("id"))
 	if err != nil {
 		fail(w, r, err)
 		return
 	}
-	fh, err := os.Open(f.Path)
-	if err != nil {
-		writeErr(w, http.StatusGone, "fichier expiré")
-		return
-	}
-	defer fh.Close()
-	st, err := fh.Stat()
-	if err != nil {
-		fail(w, r, err)
-		return
-	}
-	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(2 * time.Hour))
-	w.Header().Set("Content-Type", "audio/wav")
-	w.Header().Set("Content-Disposition", contentDisposition(f.Name))
-	w.Header().Set("Cache-Control", "private, no-store")
-	http.ServeContent(w, r, "", st.ModTime(), fh) // gère les reprises (Range)
-}
+	defer st.Close()
+	ctx := r.Context()
+	rc := http.NewResponseController(w)
+	// Pas de délai global : l'envoi dure le temps de la conversion de toute
+	// la sélection. Le délai est repoussé à chaque écriture.
+	_ = rc.SetWriteDeadline(time.Time{})
 
-func (s *server) zip(w http.ResponseWriter, r *http.Request) {
-	u := auth.UserFrom(r.Context())
-	files, name, err := s.Jobs.ZipFiles(u.ID, u.IsAdmin(), r.PathValue("id"))
-	if err != nil {
-		fail(w, r, err)
+	f, err := st.Next(ctx)
+	switch {
+	case errors.Is(err, io.EOF):
+		st.Complete()
+		writeErr(w, http.StatusUnprocessableEntity, "Aucun morceau n'a pu être converti")
+		return
+	case err != nil:
+		if ctx.Err() == nil {
+			writeErr(w, http.StatusGone, "Téléchargement annulé")
+		}
 		return
 	}
-	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(4 * time.Hour))
-	w.Header().Set("Content-Type", "application/zip")
-	w.Header().Set("Content-Disposition", contentDisposition(name))
-	w.Header().Set("Cache-Control", "private, no-store")
 
-	// Archive construite à la volée, sans compression (le WAV se compresse mal)
-	// et sans fichier intermédiaire sur la carte SD.
+	h := w.Header()
+	h.Set("Cache-Control", "private, no-store")
+	h.Set("X-Accel-Buffering", "no")
+	if st.Single {
+		h.Set("Content-Type", "audio/wav")
+		h.Set("Content-Disposition", contentDisposition(f.Name))
+		h.Set("Content-Length", strconv.FormatInt(f.Size, 10))
+		if err := sendFile(rc, w, f.Path, st); err != nil {
+			panic(http.ErrAbortHandler) // le navigateur voit un téléchargement échoué
+		}
+		st.Sent()
+		if _, err := st.Next(ctx); !errors.Is(err, io.EOF) {
+			panic(http.ErrAbortHandler)
+		}
+		st.Complete()
+		return
+	}
+
+	h.Set("Content-Type", "application/zip")
+	h.Set("Content-Disposition", contentDisposition(st.Name))
 	zw := zip.NewWriter(w)
 	now := time.Now()
-	for _, f := range files {
-		if r.Context().Err() != nil {
-			return
-		}
-		fh, err := os.Open(f.Path)
-		if err != nil {
-			log.Printf("zip : %v", err)
-			return // en-têtes déjà envoyés : l'archive sera incomplète
-		}
+	for {
 		dst, err := zw.CreateHeader(&zip.FileHeader{Name: f.Name, Method: zip.Store, Modified: now})
 		if err == nil {
-			_, err = io.Copy(dst, fh)
+			err = sendFile(rc, dst, f.Path, st)
 		}
-		fh.Close()
+		if err == nil {
+			err = zw.Flush()
+		}
+		if err == nil {
+			err = rc.Flush()
+		}
 		if err != nil {
-			return
+			panic(http.ErrAbortHandler) // archive incomplète : le navigateur la marque en échec
+		}
+		st.Sent()
+		f, err = st.Next(ctx)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			panic(http.ErrAbortHandler)
+		}
+		_ = rc.SetWriteDeadline(time.Now().Add(2 * time.Minute))
+	}
+	if failed := st.Failures(); len(failed) > 0 {
+		var b strings.Builder
+		b.WriteString("Morceaux non téléchargés :\r\n\r\n")
+		for _, t := range failed {
+			fmt.Fprintf(&b, "%d. %s - %s : %s\r\n", t.Index, t.Artist, t.Title, t.Error)
+		}
+		dst, err := zw.CreateHeader(&zip.FileHeader{Name: "ERREURS.txt", Method: zip.Store, Modified: now})
+		if err == nil {
+			_, err = io.WriteString(dst, b.String())
+		}
+		if err != nil {
+			panic(http.ErrAbortHandler)
 		}
 	}
-	_ = zw.Close()
+	if err := zw.Close(); err != nil {
+		panic(http.ErrAbortHandler)
+	}
+	st.Complete()
+}
+
+// sendFile copie un fichier vers le client en repoussant le délai d'écriture
+// à chaque bloc (un client bloqué finit par être coupé) et en publiant
+// l'avancement.
+func sendFile(rc *http.ResponseController, dst io.Writer, path string, st *jobs.Stream) error {
+	fh, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer fh.Close()
+	buf := make([]byte, 64<<10)
+	var sent int64
+	for {
+		n, rerr := fh.Read(buf)
+		if n > 0 {
+			_ = rc.SetWriteDeadline(time.Now().Add(2 * time.Minute))
+			if _, err := dst.Write(buf[:n]); err != nil {
+				return err
+			}
+			sent += int64(n)
+			st.Progress(sent)
+		}
+		if errors.Is(rerr, io.EOF) {
+			return nil
+		}
+		if rerr != nil {
+			return rerr
+		}
+	}
 }
 
 // contentDisposition : nom ASCII de repli + nom UTF-8 (RFC 6266 / 5987).

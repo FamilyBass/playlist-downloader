@@ -3,6 +3,7 @@ package jobs
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -98,6 +99,50 @@ func (h *harness) wait(user int64, id string, cond func(*View) bool) *View {
 }
 
 func finished(v *View) bool { return v.Finished() }
+func ready(v *View) bool    { return v.Ready }
+
+// drain joue le rôle du navigateur : reçoit tous les morceaux, vérifie que
+// chacun existe au moment de l'envoi, et renvoie leurs noms.
+func (h *harness) drain(user int64, id string) []string {
+	h.t.Helper()
+	st, err := h.m.OpenStream(user, false, id)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	defer st.Close()
+	var names []string
+	for {
+		f, err := st.Next(context.Background())
+		if errors.Is(err, io.EOF) {
+			st.Complete()
+			return names
+		}
+		if err != nil {
+			h.t.Fatal(err)
+		}
+		if fi, err := os.Stat(f.Path); err != nil || fi.Size() != f.Size {
+			h.t.Fatalf("fichier à envoyer : %v", err)
+		}
+		st.Progress(f.Size / 2)
+		st.Sent()
+		if _, err := os.Stat(f.Path); !errors.Is(err, os.ErrNotExist) {
+			h.t.Fatal("un WAV envoyé est supprimé aussitôt")
+		}
+		names = append(names, f.Name)
+	}
+}
+
+// wavsOnDisk compte les WAV présents dans le dossier de travail.
+func (h *harness) wavsOnDisk() int {
+	n := 0
+	filepath.WalkDir(h.m.cfg.WorkDir, func(p string, d os.DirEntry, err error) error {
+		if err == nil && strings.HasSuffix(p, ".wav") {
+			n++
+		}
+		return nil
+	})
+	return n
+}
 
 func status(err error) int {
 	var e *Error
@@ -113,29 +158,20 @@ func TestFullJob(t *testing.T) {
 	if v.State != JobQueued && v.State != JobRunning {
 		t.Fatalf("état initial : %s", v.State)
 	}
+	v = h.wait(alice, v.ID, ready)
+	if v.Streaming || v.Single || v.Tracks[0].State != TrackReady {
+		t.Fatalf("premier morceau prêt, en attente du navigateur : %+v", v)
+	}
+	names := h.drain(alice, v.ID)
+	if len(names) != 2 || names[0] != "01 - Artiste - Titre 1.wav" || names[1] != "03 - Artiste - Titre 3.wav" {
+		t.Fatalf("ordre et noms de la playlist : %v", names)
+	}
 	v = h.wait(alice, v.ID, finished)
-	if v.State != JobDone || v.Done != 2 || v.Failed != 0 || v.TotalSize != 2000 || v.ExpiresAt == nil {
+	if v.State != JobDone || v.Done != 2 || v.Failed != 0 || v.TotalSize != 2000 || v.Streaming {
 		t.Fatalf("tâche : %+v", v)
 	}
-	if v.Tracks[0].Index != 1 || v.Tracks[1].Index != 3 {
-		t.Fatal("les morceaux suivent l'ordre de la playlist")
-	}
-	if got := v.Tracks[0].FileName; got != "01 - Artiste - Titre 1.wav" {
-		t.Fatalf("nom de fichier : %q", got)
-	}
-	f, err := h.m.TrackFile(alice, false, v.ID, 3)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if st, err := os.Stat(f.Path); err != nil || st.Size() != 1000 {
-		t.Fatalf("WAV : %v", err)
-	}
-	if _, err := os.Stat(strings.TrimSuffix(f.Path, ".wav") + ".src.webm"); !errors.Is(err, os.ErrNotExist) {
-		t.Fatal("le fichier source doit être supprimé après conversion")
-	}
-	files, zipName, err := h.m.ZipFiles(alice, false, v.ID)
-	if err != nil || len(files) != 2 || zipName != "Ma playlist.zip" {
-		t.Fatalf("zip : %v %q %v", files, zipName, err)
+	if _, err := os.Stat(filepath.Join(h.m.cfg.WorkDir, v.ID)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("dossier de la tâche supprimé à la fin")
 	}
 	if len(h.audit) != 1 || h.audit[0] != "www.youtube.com" {
 		t.Fatalf("journal : %v", h.audit)
@@ -143,27 +179,129 @@ func TestFullJob(t *testing.T) {
 	if s := h.m.Stats(); s.LastSuccess == nil {
 		t.Fatal("dernier succès enregistré")
 	}
+	if _, err := h.m.OpenStream(alice, false, v.ID); status(err) != 410 {
+		t.Fatalf("rien n'est conservé après l'envoi : %v", err)
+	}
+}
+
+func TestSingleTrackName(t *testing.T) {
+	h := newHarness(t, nil)
+	v := h.wait(alice, h.create(alice, 2).ID, ready)
+	if !v.Single {
+		t.Fatal("un seul morceau : WAV direct")
+	}
+	if names := h.drain(alice, v.ID); len(names) != 1 || names[0] != "Artiste - Titre 2.wav" {
+		t.Fatalf("nom sans numéro : %v", names)
+	}
+}
+
+// La conversion n'a jamais plus d'un morceau d'avance sur l'envoi : au plus
+// deux WAV sur le disque, quelle que soit la taille de la playlist.
+func TestBoundedDiskUsage(t *testing.T) {
+	h := newHarness(t, nil)
+	h.tool.Inspection = downloadertest.Playlist(5, 180)
+	v := h.wait(alice, h.create(alice, 1, 2, 3, 4, 5).ID, ready)
+	time.Sleep(50 * time.Millisecond)
+	if n := len(h.tool.Fetched()); n != 1 {
+		t.Fatalf("personne ne reçoit : un seul morceau préparé (%d)", n)
+	}
+	st, err := h.m.OpenStream(alice, false, v.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := h.m.OpenStream(alice, false, v.ID); status(err) != 409 {
+		t.Fatalf("un seul navigateur à la fois : %v", err)
+	}
+	for i := 1; i <= 5; i++ {
+		if _, err := st.Next(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		// Pendant l'envoi du morceau i, le suivant est préparé puis attend.
+		if i < 5 {
+			h.wait(alice, v.ID, func(v *View) bool { return v.Tracks[i].State == TrackReady })
+		}
+		time.Sleep(20 * time.Millisecond)
+		if n, w := len(h.tool.Fetched()), min(i+1, 5); n != w {
+			t.Fatalf("envoi du morceau %d : %d morceaux préparés, attendu %d", i, n, w)
+		}
+		if n := h.wavsOnDisk(); n > 2 {
+			t.Fatalf("%d WAV sur le disque (2 au plus)", n)
+		}
+		st.Sent()
+	}
+	if _, err := st.Next(context.Background()); !errors.Is(err, io.EOF) {
+		t.Fatalf("fin : %v", err)
+	}
+	st.Complete()
+	st.Close()
+	if v := h.wait(alice, v.ID, finished); v.State != JobDone || v.Done != 5 {
+		t.Fatalf("tâche : %+v", v)
+	}
+}
+
+func TestInterruptedStreamCancelsJob(t *testing.T) {
+	h := newHarness(t, nil)
+	v := h.wait(alice, h.create(alice, 1, 2, 3).ID, ready)
+	st, err := h.m.OpenStream(alice, false, v.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := st.Next(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Close() // connexion coupée en plein envoi
+	h.wait(alice, v.ID, nil)
+	if _, err := os.Stat(f.Path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("fichier en cours d'envoi supprimé")
+	}
+	if _, err := os.Stat(filepath.Join(h.m.cfg.WorkDir, v.ID)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("dossier supprimé")
+	}
+	// La tâche suivante peut démarrer.
+	h.drain(bob, h.create(bob, 1).ID)
+}
+
+func TestStreamWaitsAndStopsOnCancel(t *testing.T) {
+	h := newHarness(t, nil)
+	h.tool.Block = make(chan struct{})
+	h.tool.Started = make(chan string, 10)
+	v := h.create(alice, 1)
+	<-h.tool.Started
+	st, err := h.m.OpenStream(alice, false, v.ID) // ouvert avant que le morceau soit prêt
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	errc := make(chan error, 1)
+	go func() { _, err := st.Next(context.Background()); errc <- err }()
+	if err := h.m.Cancel(alice, false, v.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-errc; !errors.Is(err, ErrStreamAborted) {
+		t.Fatalf("annulation pendant l'attente : %v", err)
+	}
 }
 
 func TestOwnership(t *testing.T) {
 	h := newHarness(t, nil)
-	v := h.wait(alice, h.create(alice, 1).ID, finished)
+	v := h.wait(alice, h.create(alice, 1).ID, ready)
 
 	if _, err := h.m.Get(bob, false, v.ID); err != ErrNotFound {
 		t.Fatalf("un autre utilisateur ne voit pas la tâche : %v", err)
 	}
-	if _, err := h.m.TrackFile(bob, false, v.ID, 1); err != ErrNotFound {
-		t.Fatalf("un autre utilisateur ne lit pas les fichiers : %v", err)
-	}
-	if _, _, err := h.m.ZipFiles(bob, false, v.ID); err != ErrNotFound {
-		t.Fatalf("ni l'archive : %v", err)
+	if _, err := h.m.OpenStream(bob, false, v.ID); err != ErrNotFound {
+		t.Fatalf("un autre utilisateur ne reçoit pas les fichiers : %v", err)
 	}
 	if err := h.m.Cancel(bob, false, v.ID); err != ErrNotFound {
 		t.Fatalf("ni l'annulation : %v", err)
 	}
-	if _, err := h.m.TrackFile(bob, true, v.ID, 1); err != nil {
-		t.Fatalf("un admin peut lire : %v", err)
+	st, err := h.m.OpenStream(bob, true, v.ID)
+	if err != nil {
+		t.Fatalf("un admin peut récupérer : %v", err)
 	}
+	st.Close()
 	if len(h.m.List(bob)) != 0 || len(h.m.List(alice)) != 1 {
 		t.Fatal("List ne renvoie que ses propres tâches")
 	}
@@ -235,8 +373,8 @@ func TestQueueLimits(t *testing.T) {
 		t.Fatalf("file pleine : %v", err)
 	}
 	close(h.tool.Block)
-	h.wait(alice, a.ID, finished)
-	h.wait(bob, b.ID, finished)
+	h.drain(alice, a.ID)
+	h.drain(bob, b.ID)
 }
 
 func TestCancelRunningAndQueued(t *testing.T) {
@@ -271,7 +409,11 @@ func TestPartialAndTotalFailure(t *testing.T) {
 	h.tool.FailFetch = map[string]error{
 		h.tool.Inspection.Entries[1].URL: &downloader.UserError{Msg: "Vidéo privée"},
 	}
-	v := h.wait(alice, h.create(alice, 1, 2, 3).ID, finished)
+	id := h.create(alice, 1, 2, 3).ID
+	if names := h.drain(alice, id); len(names) != 2 {
+		t.Fatalf("seuls les morceaux convertis sont envoyés : %v", names)
+	}
+	v := h.wait(alice, id, finished)
 	if v.State != JobDone || v.Done != 2 || v.Failed != 1 || v.Tracks[1].Error != "Vidéo privée" {
 		t.Fatalf("échec partiel : %+v", v)
 	}
@@ -281,8 +423,8 @@ func TestPartialAndTotalFailure(t *testing.T) {
 	if v.State != JobFailed || v.Done != 0 || v.Tracks[0].Error != "erreur inattendue" {
 		t.Fatalf("échec total : %+v", v)
 	}
-	if _, _, err := h.m.ZipFiles(bob, false, v.ID); status(err) != 409 {
-		t.Fatal("pas d'archive sans fichier")
+	if _, err := h.m.OpenStream(bob, false, v.ID); status(err) != 410 {
+		t.Fatal("rien à envoyer")
 	}
 }
 
@@ -296,7 +438,9 @@ func TestSizeLimits(t *testing.T) {
 	// Estimation correcte mais fichiers réels plus gros que prévu (40 Mo chacun).
 	h2 := newHarness(t, func(c *Config) { c.MaxJobBytes = 70 << 20 })
 	h2.tool.Size = 40 << 20
-	v := h2.wait(alice, h2.create(alice, 1, 2).ID, finished)
+	id := h2.create(alice, 1, 2).ID
+	h2.drain(alice, id)
+	v := h2.wait(alice, id, finished)
 	if v.Done != 1 || v.Tracks[1].Error != "Taille maximale du téléchargement atteinte" {
 		t.Fatalf("limite réelle : %+v", v)
 	}
@@ -309,11 +453,24 @@ func TestDiskSpace(t *testing.T) {
 	if _, err := h.m.Create(alice, ins.ID, []int{1}, ""); status(err) != 507 {
 		t.Fatalf("espace insuffisant : %v", err)
 	}
+	// Seuls deux morceaux comptent, pas toute la playlist (≈ 31,8 Mo chacun).
+	h.m.freeSpace = func(string) (uint64, error) { return 1<<30 + 70<<20, nil }
+	h.tool.Inspection = downloadertest.Playlist(40, 180)
+	ins = h.inspect(alice)
+	all := make([]int, 40)
+	for i := range all {
+		all[i] = i + 1
+	}
+	if _, err := h.m.Create(alice, ins.ID, all, ""); err != nil {
+		t.Fatalf("40 morceaux avec la place pour 2 : %v", err)
+	}
 }
 
 func TestTTLExpiry(t *testing.T) {
 	h := newHarness(t, nil)
-	v := h.wait(alice, h.create(alice, 1).ID, finished)
+	id := h.create(alice, 1).ID
+	h.drain(alice, id)
+	v := h.wait(alice, id, finished)
 	h.advance(29 * time.Minute)
 	h.m.Sweep()
 	if _, err := h.m.Get(alice, false, v.ID); err != nil {
@@ -323,9 +480,6 @@ func TestTTLExpiry(t *testing.T) {
 	h.m.Sweep()
 	if _, err := h.m.Get(alice, false, v.ID); err != ErrNotFound {
 		t.Fatal("expirée après le TTL")
-	}
-	if _, err := os.Stat(filepath.Join(h.m.cfg.WorkDir, v.ID)); !errors.Is(err, os.ErrNotExist) {
-		t.Fatal("fichiers supprimés à l'expiration")
 	}
 }
 
@@ -343,6 +497,21 @@ func TestAbandonedJobIsCancelled(t *testing.T) {
 	h.advance(11 * time.Minute)
 	h.m.Sweep()
 	h.wait(alice, v.ID, nil)
+}
+
+func TestUnclaimedReadyJobIsCancelled(t *testing.T) {
+	h := newHarness(t, nil)
+	v := h.wait(alice, h.create(alice, 1, 2).ID, ready)
+	// La page est suivie (Get), mais le navigateur ne lance jamais le téléchargement.
+	for i := 0; i < 3; i++ {
+		h.advance(4 * time.Minute)
+		h.m.Get(alice, false, v.ID)
+		h.m.Sweep()
+	}
+	h.wait(alice, v.ID, nil)
+	if n := h.wavsOnDisk(); n != 0 {
+		t.Fatalf("WAV restants : %d", n)
+	}
 }
 
 func TestSweepRemovesOrphansAndInspections(t *testing.T) {

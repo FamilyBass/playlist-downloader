@@ -1,10 +1,10 @@
 # Family Downloader (playlist-downloader)
 
-Application web légère de l'association Family Bass : on colle l'adresse d'une playlist (ou d'un titre) **YouTube** ou **SoundCloud**, on choisit les morceaux, et on récupère des fichiers **WAV** (un par un ou en `.zip`).
+Application web légère de l'association Family Bass : on colle l'adresse d'une playlist (ou d'un titre) **YouTube** ou **SoundCloud**, on choisit les morceaux, et les fichiers **WAV** arrivent directement sur l'appareil de l'utilisateur (un WAV pour un titre, une archive `.zip` pour une playlist).
 
 - Un seul binaire Go statique, frontend React embarqué, pensé pour un **Raspberry Pi 3** partagé avec [Family Planning](https://github.com/FamilyBass/planificateur-soirees).
 - **Pas de comptes ici** : la connexion se fait avec son compte Family Planning (cookie de session partagé sur `.familybass.com`). Accès réservé aux rôles `volunteer` et `admin`.
-- Pas de base de données : les tâches vivent en mémoire, les WAV sont supprimés 30 minutes après la fin.
+- **Rien n'est stocké sur le serveur** : chaque morceau est converti, envoyé au navigateur puis supprimé aussitôt. La conversion n'a jamais plus d'un morceau d'avance, donc la carte SD ne contient que deux morceaux au plus, quelle que soit la taille de la playlist. Pas de base de données : les tâches vivent en mémoire.
 
 Les règles du projet (architecture, sécurité, limites) sont dans [`claude.md`](claude.md). Le déploiement sur le Pi est décrit dans [`docs/DEPLOIEMENT.md`](docs/DEPLOIEMENT.md).
 
@@ -22,7 +22,8 @@ Les règles du projet (architecture, sécurité, limites) sont dans [`claude.md`
 1. Non connecté : redirection vers la page de connexion de Family Planning (`?next=` ramène ici).
 2. **Analyser** une URL : liste des morceaux (titre, artiste, durée, miniature) sans rien télécharger. Les morceaux privés, en direct ou de plus de 20 minutes sont grisés.
 3. **Télécharger** la sélection en WAV 16 bits / 44,1 kHz (ou 24 bits / 48 kHz) : progression en direct (SSE), un morceau à la fois, une tâche à la fois sur le serveur (file d'attente).
-4. Récupérer chaque WAV ou l'archive `.zip`. Les erreurs (vidéo privée, bloquée…) n'arrêtent pas la tâche et sont détaillées.
+4. Dès que le premier morceau est converti, le navigateur lance le téléchargement : les morceaux arrivent au fil de la conversion (WAV seul, ou `.zip` construit à la volée). Les erreurs (vidéo privée, bloquée…) n'arrêtent pas la tâche : elles sont affichées et listées dans `ERREURS.txt` de l'archive.
+5. Contrepartie : un téléchargement interrompu (connexion coupée, onglet du téléchargement annulé) ne peut pas reprendre, il faut le relancer.
 
 Le WAV n'améliore pas la qualité (la source est déjà compressée en AAC/Opus/MP3) : il sert à la compatibilité avec les logiciels de sono et de DJ.
 
@@ -54,7 +55,7 @@ Toutes les variables sont préfixées `FAMILY_DL_` (fichier `.env` en local, `/e
 | Variable | Défaut | Rôle |
 |---|---|---|
 | `FAMILY_DL_ADDR` | `127.0.0.1:8081` | Adresse d'écoute (locale : l'accès public passe par le tunnel) |
-| `FAMILY_DL_WORK_DIR` | `work` | WAV temporaires (purgé au démarrage) |
+| `FAMILY_DL_WORK_DIR` | `work` | Morceaux en cours de conversion/envoi, deux au plus (purgé au démarrage) |
 | `FAMILY_DL_DATA_DIR` | `data` | Journal d'audit, cache de yt-dlp |
 | `FAMILY_DL_YTDLP_PATH` / `FAMILY_DL_FFMPEG_PATH` | `yt-dlp` / `ffmpeg` | Chemins des outils |
 | `FAMILY_DL_YTDLP_COOKIES` | | Fichier `cookies.txt` (vérification anti-robot YouTube) |
@@ -67,11 +68,11 @@ Toutes les variables sont préfixées `FAMILY_DL_` (fichier `.env` en local, `/e
 | `FAMILY_DL_AUTH_CACHE_SECONDS` | `45` | Cache de la réponse de Family Planning |
 | `FAMILY_DL_MAX_TRACKS` | `50` | Morceaux par tâche |
 | `FAMILY_DL_MAX_TRACK_MINUTES` | `20` | Durée max d'un morceau |
-| `FAMILY_DL_MAX_JOB_MB` | `2048` | Taille max d'une tâche (WAV) |
-| `FAMILY_DL_MIN_FREE_MB` | `1024` | Espace disque à toujours laisser libre |
+| `FAMILY_DL_MAX_JOB_MB` | `2048` | Volume max d'un téléchargement (envoyé, pas stocké) |
+| `FAMILY_DL_MIN_FREE_MB` | `1024` | Espace disque à toujours laisser libre sur la carte SD |
 | `FAMILY_DL_MAX_QUEUED` | `2` | Tâches en file d'attente |
-| `FAMILY_DL_JOB_TTL_MINUTES` | `30` | Conservation des WAV après la fin |
-| `FAMILY_DL_ABANDON_MINUTES` | `10` | Annulation d'une tâche que plus personne ne suit |
+| `FAMILY_DL_JOB_TTL_MINUTES` | `30` | Conservation du récapitulatif d'une tâche terminée (aucun fichier) |
+| `FAMILY_DL_ABANDON_MINUTES` | `10` | Annulation d'une tâche que plus personne ne suit, ou dont le téléchargement n'est jamais lancé |
 | `FAMILY_DL_AUDIT_DAYS` | `30` | Conservation du journal d'audit |
 
 ## Sécurité (résumé)
@@ -80,7 +81,7 @@ Toutes les variables sont préfixées `FAMILY_DL_` (fichier `.env` en local, `/e
 - Jamais de shell : arguments séparés, `--` avant l'URL, `--ignore-config`, `--no-exec`.
 - Fichiers servis uniquement à l'utilisateur qui a lancé la tâche (ou à un admin), par identifiant aléatoire de 128 bits.
 - CSRF : en-tête `Origin` + `Content-Type: application/json` exigés sur toute requête qui modifie.
-- Limites par utilisateur et par IP (IP réelle via `CF-Connecting-IP` derrière Cloudflare), une tâche active par utilisateur, file d'attente bornée, quota disque.
+- Limites par utilisateur et par IP (IP réelle via `CF-Connecting-IP` derrière Cloudflare), une tâche active par utilisateur, file d'attente bornée, un seul navigateur par tâche, espace disque vérifié avant chaque morceau.
 - Journal d'audit minimal (id utilisateur, date, hôte, nombre de morceaux), purgé après 30 jours.
 - Service systemd durci, priorité basse : Family Planning reste prioritaire sur le Pi.
 

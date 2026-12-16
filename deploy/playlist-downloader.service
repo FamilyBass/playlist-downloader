@@ -45,8 +45,8 @@ RestrictNamespaces=true
 LockPersonality=true
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 UMask=0077
-# Seul dossier accessible en écriture. Dossier de travail sur un disque USB :
-# l'ajouter via « systemctl edit playlist-downloader » (voir docs/DEPLOIEMENT.md).
+# Seul dossier accessible en écriture (journal d'audit, cache de yt-dlp et
+# au plus deux morceaux en cours de conversion/envoi).
 ReadWritePaths=/var/lib/playlist-downloader
 
 [Install]

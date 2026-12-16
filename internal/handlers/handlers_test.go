@@ -6,7 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -56,7 +56,7 @@ func newEnv(t *testing.T, rl *RateLimits) *env {
 		LoginURL:      "https://planning.familybass.com/",
 		Version:       "v-test",
 		WorkDir:       t.TempDir(),
-		MaxTracks:     50, MaxTrackMin: 20, JobTTLMin: 30,
+		MaxTracks:     50, MaxTrackMin: 20,
 		Tools:        func() Tools { return Tools{YtDlp: "2026.01.01", Ffmpeg: "ffmpeg version 7"} },
 		Static:       fstest.MapFS{"index.html": {Data: []byte("<html>SPA</html>")}, "assets/app.js": {Data: []byte("x")}},
 		RateLimits:   rl,
@@ -106,7 +106,8 @@ func (e *env) expect(want int, user, method, path string, body any, out any) {
 
 const alice, bob, admin = "1:volunteer", "2:volunteer", "3:admin"
 
-// startJob analyse puis lance un téléchargement et attend sa fin.
+// startJob analyse, lance un téléchargement et attend que le premier morceau
+// soit prêt (moment où l'IHM déclenche le téléchargement).
 func (e *env) startJob(user string, items ...int) jobs.View {
 	e.t.Helper()
 	var ins jobs.InspectionView
@@ -114,12 +115,23 @@ func (e *env) startJob(user string, items ...int) jobs.View {
 	var v jobs.View
 	e.expect(201, user, "POST", "/api/jobs", map[string]any{"inspection_id": ins.ID, "items": items, "format": "wav16"}, &v)
 	deadline := time.Now().Add(5 * time.Second)
-	for !v.Finished() && time.Now().Before(deadline) {
+	for !v.Ready && !v.Finished() && time.Now().Before(deadline) {
 		time.Sleep(20 * time.Millisecond)
 		e.expect(200, user, "GET", "/api/jobs/"+v.ID, nil, &v)
 	}
-	if v.State != jobs.JobDone {
+	if !v.Ready {
 		e.t.Fatalf("tâche : %+v", v)
+	}
+	return v
+}
+
+func (e *env) waitFinished(user, id string) jobs.View {
+	e.t.Helper()
+	var v jobs.View
+	deadline := time.Now().Add(5 * time.Second)
+	for !v.Finished() && time.Now().Before(deadline) {
+		e.expect(200, user, "GET", "/api/jobs/"+id, nil, &v)
+		time.Sleep(20 * time.Millisecond)
 	}
 	return v
 }
@@ -144,7 +156,7 @@ func TestPublicRoutes(t *testing.T) {
 
 func TestAuthRequired(t *testing.T) {
 	e := newEnv(t, nil)
-	for _, p := range []string{"/api/session", "/api/jobs", "/api/jobs/abc", "/api/jobs/abc/events", "/api/jobs/abc/zip", "/api/jobs/abc/files/1"} {
+	for _, p := range []string{"/api/session", "/api/jobs", "/api/jobs/abc", "/api/jobs/abc/events", "/api/jobs/abc/download"} {
 		e.expect(401, "", "GET", p, nil, nil)
 	}
 	e.expect(401, "", "POST", "/api/inspect", map[string]string{"url": "x"}, nil)
@@ -173,52 +185,50 @@ func TestCSRF(t *testing.T) {
 	}
 }
 
-func TestDownloadFlow(t *testing.T) {
+func TestDownloadZip(t *testing.T) {
 	e := newEnv(t, nil)
-	v := e.startJob(alice, 1, 2)
+	e.tool.FailFetch = map[string]error{e.tool.Inspection.Entries[2].URL: errors.New("boom")}
+	v := e.startJob(alice, 1, 2, 3)
 
-	resp := e.do(alice, "GET", fmt.Sprintf("/api/jobs/%s/files/2", v.ID), nil)
+	// Les autres utilisateurs ne voient rien, un admin si.
+	e.expect(404, bob, "GET", "/api/jobs/"+v.ID, nil, nil)
+	e.expect(404, bob, "GET", "/api/jobs/"+v.ID+"/download", nil, nil)
+	e.expect(404, bob, "DELETE", "/api/jobs/"+v.ID, nil, nil)
+	e.expect(200, admin, "GET", "/api/jobs/"+v.ID, nil, nil)
+
+	resp := e.do(alice, "GET", "/api/jobs/"+v.ID+"/download", nil)
 	b, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
-	if resp.StatusCode != 200 || len(b) != 1000 || resp.Header.Get("Content-Type") != "audio/wav" {
-		t.Fatalf("WAV : %d %d %s", resp.StatusCode, len(b), resp.Header.Get("Content-Type"))
-	}
-	if cd := resp.Header.Get("Content-Disposition"); !strings.Contains(cd, `filename="02 - Artiste - Titre 2.wav"`) || !strings.Contains(cd, "filename*=UTF-8''02%20-%20Artiste") {
-		t.Fatalf("Content-Disposition : %s", cd)
-	}
-
-	// Reprise de téléchargement (Range).
-	req, _ := http.NewRequest("GET", e.srv.URL+fmt.Sprintf("/api/jobs/%s/files/1", v.ID), nil)
-	req.Header.Set("X-Test-User", alice)
-	req.Header.Set("Range", "bytes=900-")
-	r2, _ := http.DefaultClient.Do(req)
-	b, _ = io.ReadAll(r2.Body)
-	r2.Body.Close()
-	if r2.StatusCode != 206 || len(b) != 100 {
-		t.Fatalf("Range : %d %d", r2.StatusCode, len(b))
-	}
-
-	// Archive zip.
-	resp = e.do(alice, "GET", fmt.Sprintf("/api/jobs/%s/zip", v.ID), nil)
-	b, _ = io.ReadAll(resp.Body)
-	resp.Body.Close()
 	if resp.StatusCode != 200 || resp.Header.Get("Content-Type") != "application/zip" {
-		t.Fatalf("zip : %d", resp.StatusCode)
+		t.Fatalf("zip : %d %s", resp.StatusCode, b)
+	}
+	if cd := resp.Header.Get("Content-Disposition"); !strings.Contains(cd, `filename="Ma playlist.zip"`) {
+		t.Fatalf("Content-Disposition : %s", cd)
 	}
 	zr, err := zip.NewReader(bytes.NewReader(b), int64(len(b)))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(zr.File) != 2 || zr.File[0].Name != "01 - Artiste - Titre 1.wav" || zr.File[0].Method != zip.Store {
-		t.Fatalf("contenu du zip : %v", zr.File)
+	var names []string
+	for _, f := range zr.File {
+		names = append(names, f.Name)
+	}
+	if len(zr.File) != 3 || names[0] != "01 - Artiste - Titre 1.wav" || names[1] != "02 - Artiste - Titre 2.wav" ||
+		names[2] != "ERREURS.txt" || zr.File[0].Method != zip.Store || zr.File[0].UncompressedSize64 != 1000 {
+		t.Fatalf("contenu du zip : %v", names)
+	}
+	rc, _ := zr.File[2].Open()
+	txt, _ := io.ReadAll(rc)
+	if !strings.Contains(string(txt), "3. Artiste - Titre 3 : erreur inattendue") {
+		t.Fatalf("ERREURS.txt : %s", txt)
 	}
 
-	// Les autres utilisateurs ne voient rien, un admin si.
-	e.expect(404, bob, "GET", "/api/jobs/"+v.ID, nil, nil)
-	e.expect(404, bob, "GET", fmt.Sprintf("/api/jobs/%s/files/1", v.ID), nil, nil)
-	e.expect(404, bob, "GET", fmt.Sprintf("/api/jobs/%s/zip", v.ID), nil, nil)
-	e.expect(404, bob, "DELETE", "/api/jobs/"+v.ID, nil, nil)
-	e.expect(200, admin, "GET", "/api/jobs/"+v.ID, nil, nil)
+	v = e.waitFinished(alice, v.ID)
+	if v.State != jobs.JobDone || v.Done != 2 || v.Failed != 1 {
+		t.Fatalf("tâche : %+v", v)
+	}
+	// Rien n'est conservé : pas de second téléchargement.
+	e.expect(410, alice, "GET", "/api/jobs/"+v.ID+"/download", nil, nil)
 
 	var list []jobs.View
 	e.expect(200, alice, "GET", "/api/jobs", nil, &list)
@@ -229,12 +239,60 @@ func TestDownloadFlow(t *testing.T) {
 	if len(list) != 0 {
 		t.Fatal("liste vide pour Bob")
 	}
-
-	e.expect(400, alice, "GET", fmt.Sprintf("/api/jobs/%s/files/abc", v.ID), nil, nil)
-	e.expect(404, alice, "GET", fmt.Sprintf("/api/jobs/%s/files/9", v.ID), nil, nil)
-
 	e.expect(204, alice, "DELETE", "/api/jobs/"+v.ID, nil, nil)
 	e.expect(404, alice, "GET", "/api/jobs/"+v.ID, nil, nil)
+}
+
+func TestDownloadSingleWAV(t *testing.T) {
+	e := newEnv(t, nil)
+	v := e.startJob(alice, 2)
+	resp := e.do(alice, "GET", "/api/jobs/"+v.ID+"/download", nil)
+	b, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || len(b) != 1000 || resp.Header.Get("Content-Type") != "audio/wav" || resp.ContentLength != 1000 {
+		t.Fatalf("WAV : %d %d %s", resp.StatusCode, len(b), resp.Header.Get("Content-Type"))
+	}
+	if cd := resp.Header.Get("Content-Disposition"); !strings.Contains(cd, `filename="Artiste - Titre 2.wav"`) || !strings.Contains(cd, "filename*=UTF-8''Artiste%20-%20Titre%202.wav") {
+		t.Fatalf("Content-Disposition : %s", cd)
+	}
+	if v := e.waitFinished(alice, v.ID); v.State != jobs.JobDone {
+		t.Fatalf("tâche : %+v", v)
+	}
+}
+
+func TestDownloadAllFailed(t *testing.T) {
+	e := newEnv(t, nil)
+	e.tool.Block = make(chan struct{})
+	e.tool.FailFetch = map[string]error{e.tool.Inspection.Entries[0].URL: errors.New("boom")}
+	var ins jobs.InspectionView
+	e.expect(200, alice, "POST", "/api/inspect", map[string]string{"url": "https://www.youtube.com/playlist?list=PL1"}, &ins)
+	var v jobs.View
+	e.expect(201, alice, "POST", "/api/jobs", map[string]any{"inspection_id": ins.ID, "items": []int{1}}, &v)
+	go func() { time.Sleep(100 * time.Millisecond); close(e.tool.Block) }()
+	e.expect(422, alice, "GET", "/api/jobs/"+v.ID+"/download", nil, nil)
+	if v := e.waitFinished(alice, v.ID); v.State != jobs.JobFailed {
+		t.Fatalf("tâche : %+v", v)
+	}
+}
+
+// Connexion coupée en plein envoi : la tâche est annulée et tout est supprimé.
+func TestDownloadInterrupted(t *testing.T) {
+	e := newEnv(t, nil)
+	e.tool.Size = 4 << 20
+	v := e.startJob(alice, 1, 2, 3)
+	resp := e.do(alice, "GET", "/api/jobs/"+v.ID+"/download", nil)
+	io.ReadFull(resp.Body, make([]byte, 1000))
+	resp.Body.Close()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		r := e.do(alice, "GET", "/api/jobs/"+v.ID, nil)
+		r.Body.Close()
+		if r.StatusCode == 404 {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("tâche annulée après l'interruption")
 }
 
 func TestInspectErrors(t *testing.T) {
@@ -261,7 +319,13 @@ func TestSSE(t *testing.T) {
 	if resp.Header.Get("Content-Type") != "text/event-stream" {
 		t.Fatalf("type : %s", resp.Header.Get("Content-Type"))
 	}
-	go func() { time.Sleep(200 * time.Millisecond); close(e.tool.Block) }()
+	go func() {
+		time.Sleep(600 * time.Millisecond) // laisse passer quelques heartbeats
+		close(e.tool.Block)
+		d := e.do(alice, "GET", "/api/jobs/"+v.ID+"/download", nil) // le navigateur récupère le fichier
+		io.Copy(io.Discard, d.Body)
+		d.Body.Close()
+	}()
 
 	sc := bufio.NewScanner(resp.Body)
 	var last jobs.View

@@ -23,8 +23,6 @@ export function fmtBytes(n: number): string {
   return `${Math.max(1, Math.round(n / 1024))} Ko`
 }
 
-const tf = new Intl.DateTimeFormat('fr-FR', { hour: '2-digit', minute: '2-digit' })
-export const fmtTime = (iso: string) => tf.format(new Date(iso))
 
 /** Durée inconnue comptée 5 minutes dans les estimations (comme le serveur). */
 export const UNKNOWN_DURATION = 300

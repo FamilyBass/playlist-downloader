@@ -9,7 +9,6 @@ export interface AppConfig {
   login_url: string
   max_tracks: number
   max_track_minutes: number
-  job_ttl_minutes: number
   abandon_minutes: number
   formats: Format[]
 }
@@ -39,7 +38,7 @@ export interface Inspection {
 }
 
 export type JobState = 'queued' | 'running' | 'done' | 'failed' | 'cancelled'
-export type TrackState = 'pending' | 'downloading' | 'converting' | 'done' | 'error' | 'skipped'
+export type TrackState = 'pending' | 'downloading' | 'converting' | 'ready' | 'sending' | 'done' | 'error' | 'skipped'
 
 export interface JobTrack {
   index: number
@@ -62,7 +61,12 @@ export interface Job {
   queue_position?: number
   created_at: string
   finished_at?: string
-  expires_at?: string
+  /** Un morceau converti attend : le navigateur doit lancer le téléchargement. */
+  ready: boolean
+  /** Un navigateur reçoit déjà les fichiers. */
+  streaming: boolean
+  /** Un seul morceau : WAV direct plutôt qu'une archive zip. */
+  single: boolean
   done: number
   failed: number
   total_size: number
@@ -104,6 +108,6 @@ export const api = {
   cancel: (id: string) => request<void>('DELETE', `/jobs/${id}`),
 }
 
-export const fileURL = (jobId: string, index: number) => `/api/jobs/${jobId}/files/${index}`
-export const zipURL = (jobId: string) => `/api/jobs/${jobId}/zip`
+/** Envoi des fichiers au fil de la conversion (WAV seul ou zip). Rien n'est conservé sur le serveur. */
+export const downloadURL = (jobId: string) => `/api/jobs/${jobId}/download`
 export const eventsURL = (jobId: string) => `/api/jobs/${jobId}/events`

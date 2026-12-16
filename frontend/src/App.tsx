@@ -115,7 +115,7 @@ function Main({ cfg, user }: { cfg: AppConfig; user: Session }) {
   useEffect(() => {
     api
       .jobs()
-      .then((list) => setJob(list.find((j) => !isFinished(j) || j.state === 'done') ?? null))
+      .then((list) => setJob(list.find((j) => !isFinished(j)) ?? null))
       .catch(() => undefined)
       .finally(() => setRestored(true))
   }, [])

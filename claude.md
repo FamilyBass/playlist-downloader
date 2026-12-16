@@ -47,8 +47,8 @@ Projet frère de Family Planning (dépôt séparé `playlist-downloader`, binair
 3. **Analyser** : le backend liste les morceaux (`yt-dlp --flat-playlist -J`) sans rien télécharger : titre, artiste, durée, miniature. Le résultat (dont les URL des morceaux, revalidées) reste **côté serveur** 30 min ; le client ne renvoie ensuite que des numéros de morceaux.
 4. Cocher / décocher les morceaux (tout sélectionné par défaut), voir la durée totale et une **estimation de taille WAV**.
 5. **Télécharger** : lancement de la tâche, progression par morceau (en attente / téléchargement / conversion / terminé / erreur).
-6. Récupérer chaque `.wav` individuellement **ou** l'ensemble dans un `.zip` (compression `Store`).
-7. Les erreurs partielles (vidéo privée, supprimée, bloquée géographiquement) n'interrompent pas la tâche : elles sont listées dans un rapport explicite.
+6. **Rien n'est stocké sur le Pi** : dès que le premier morceau est converti, le navigateur lance le téléchargement et reçoit les morceaux au fil de la conversion (un `.wav` pour un titre seul, sinon un `.zip` en compression `Store` construit à la volée). Chaque WAV est supprimé dès son envoi ; la conversion n'a jamais plus d'un morceau d'avance (au plus deux morceaux sur le disque). Un envoi interrompu annule la tâche : il faut la relancer (pas de reprise).
+7. Les erreurs partielles (vidéo privée, supprimée, bloquée géographiquement) n'interrompent pas la tâche : elles sont affichées dans l'IHM et listées dans `ERREURS.txt` à la fin de l'archive.
 
 ### Règles de conversion
 - Sortie par défaut : **WAV PCM 16 bits, 44,1 kHz, stéréo** ; option 48 kHz / 24 bits.
@@ -59,9 +59,9 @@ Projet frère de Family Planning (dépôt séparé `playlist-downloader`, binair
 Les limites restent actives même avec l'authentification (défense en profondeur), **par utilisateur** et par IP :
 - Liste blanche stricte d'hôtes d'URL (`youtube.com`, `www.youtube.com`, `music.youtube.com`, `youtu.be`, `soundcloud.com`, `on.soundcloud.com`), `https` uniquement.
 - 1 tâche active globalement (2 en file d'attente), 1 conversion `ffmpeg` à la fois, **1 tâche active par utilisateur**.
-- 50 morceaux max par tâche, 20 min max par morceau, taille totale max par tâche (ex. 2 Go), quota disque global avec message clair.
+- 50 morceaux max par tâche, 20 min max par morceau, volume max par téléchargement (2 Go), espace disque vérifié avant chaque morceau avec message clair.
 - Limitation de débit par utilisateur et par IP (IP réelle lue dans `CF-Connecting-IP` derrière Cloudflare, comme dans Family Planning).
-- Nettoyage automatique des fichiers (TTL de 30 min après la fin de la tâche, purge au démarrage, dossiers orphelins), annulation d'une tâche que plus personne ne suit depuis `FAMILY_DL_ABANDON_MINUTES` (10 min : un téléphone en veille quelques minutes ne perd rien).
+- Nettoyage automatique (suppression de chaque WAV dès son envoi, purge au démarrage, dossiers orphelins), annulation d'une tâche que plus personne ne suit, ou dont le téléchargement n'est pas lancé, depuis `FAMILY_DL_ABANDON_MINUTES` (10 min : un téléphone en veille quelques minutes ne perd rien). Le récapitulatif (sans fichiers) reste visible 30 min.
 - **Traçabilité** : journal minimal (id utilisateur, date, hôte de l'URL, nombre de morceaux) conservé 30 jours, puis purgé. Il sert à identifier un usage abusif, sans garder plus que nécessaire.
 - Règles Cloudflare en complément (rate limiting / WAF) à documenter dans le README.
 
@@ -75,7 +75,7 @@ Les limites restent actives même avec l'authentification (défense en profondeu
 - Unité `systemd` durcie : utilisateur dédié sans shell, `NoNewPrivileges`, `ProtectSystem=strict`, `ReadWritePaths` limité au dossier de travail, `PrivateTmp`, `MemoryMax` (ex. 400 Mo), `Nice`/`CPUWeight` bas pour ne jamais gêner Family Planning ; `ffmpeg` lancé avec `-threads 1` et `nice`.
 
 ## 7. Contraintes propres au Pi 3 et maintenance
-- **Usure de la microSD** : les WAV pèsent ~10 Mo/min (un titre de 5 min ≈ 50 Mo ; une playlist de 50 titres ≈ 2,5 Go). Dossier de travail configurable, idéalement sur un **disque USB** ; pas de `tmpfs` (1 Go de RAM). Traiter les morceaux **un par un** et supprimer les fichiers dès qu'ils sont servis ou expirés.
+- **Usure de la microSD** : les WAV pèsent ~10 Mo/min (un titre de 5 min ≈ 50 Mo ; une playlist de 50 titres ≈ 2,5 Go). **Aucun stockage des WAV** : envoi au fil de la conversion, au plus deux morceaux sur la carte à la fois, quelle que soit la taille de la playlist ; pas de `tmpfs` (1 Go de RAM).
 - Construire le `.zip` **à la volée en streaming** (`archive/zip` sur le `ResponseWriter`) plutôt que d'écrire une archive de plus sur le disque.
 - `yt-dlp` casse régulièrement quand YouTube/SoundCloud changent : c'est la principale fragilité. YouTube exige aussi un moteur JavaScript (**deno**, installé par `update-ytdlp.sh` sur arm64/amd64 ; absent en ARM 32 bits) et peut demander un fichier de cookies (`FAMILY_DL_YTDLP_COOKIES`) si le serveur est pris pour un robot. Aucune clé d'API YouTube ni SoundCloud n'est nécessaire. `deploy/update-ytdlp.sh` + timer `systemd` quotidien (téléchargement de la dernière release avec vérification du hash, retour arrière si `yt-dlp --version` échoue). La version de `yt-dlp` et la date du dernier téléchargement réussi sont visibles dans `/api/health` (admin). Le parsing du JSON de `yt-dlp` doit être tolérant (champs optionnels, champs inconnus ignorés).
 - Même version de Go et mêmes conventions de dépôt que Family Planning ; Dependabot (ou Renovate) activé sur Go et npm dans les deux dépôts.
@@ -93,9 +93,8 @@ Toutes les routes sauf `/api/health` exigent une session valide.
 | `POST` | `/api/jobs` | `{inspection_id, items[], format}` → crée la tâche (`201`) |
 | `GET` | `/api/jobs/{id}` | État de la tâche |
 | `GET` | `/api/jobs/{id}/events` | Flux SSE (`event: job` à chaque changement, `: ping` toutes les 15 s, `event: gone`) |
-| `GET` | `/api/jobs/{id}/files/{index}` | Télécharge un `.wav` (reprise `Range` possible) |
-| `GET` | `/api/jobs/{id}/zip` | Télécharge l'ensemble en `.zip` (streaming, sans compression) |
-| `DELETE` | `/api/jobs/{id}` | Annule (en attente / en cours) ou supprime les fichiers (terminée) |
+| `GET` | `/api/jobs/{id}/download` | Envoi au fil de la conversion : `.wav` (un titre) ou `.zip` en streaming. Un seul navigateur par tâche ; `410` une fois envoyé (rien n'est conservé) |
+| `DELETE` | `/api/jobs/{id}` | Annule (en attente / en cours) ou oublie le récapitulatif (terminée) |
 
 ## 9. Structure de dossiers attendue
 ```text
@@ -105,11 +104,11 @@ playlist-downloader/
 │   ├── config/                     # Port, dossier de travail, limites, chemins yt-dlp/ffmpeg
 │   ├── auth/                       # Interface Authenticator, client Family Planning (/api/me), cache, middleware, contrôle Origin
 │   ├── downloader/                 # Wrappers yt-dlp / ffmpeg (interface Tool), parsing JSON ; downloadertest/ = faux outil
-│   ├── jobs/                       # File d'attente, état des tâches, propriété par utilisateur, TTL, nettoyage, annulation
+│   ├── jobs/                       # File d'attente, état des tâches, propriété par utilisateur, remise des morceaux (Stream), nettoyage, annulation
 │   ├── validate/                   # Liste blanche d'URL, assainissement des noms de fichiers
 │   ├── ratelimit/                  # Limitation par utilisateur et par IP (CF-Connecting-IP)
 │   ├── audit/                      # Journal minimal (id utilisateur, hôte, nombre de morceaux), rétention 30 jours
-│   └── handlers/                   # Endpoints REST + SSE + zip streaming
+│   └── handlers/                   # Endpoints REST + SSE + envoi WAV/zip en streaming
 ├── frontend/                       # React + Vite + TypeScript
 ├── deploy/
 │   ├── playlist-downloader.service # Unité systemd durcie

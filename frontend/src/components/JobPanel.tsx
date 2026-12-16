@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react'
-import { api, eventsURL, fileURL, isFinished, zipURL, type AppConfig, type Job, type JobTrack } from '../api'
-import { fmtBytes, fmtTime } from '../format'
+import { useEffect, useRef, useState } from 'react'
+import { api, downloadURL, eventsURL, isFinished, type AppConfig, type Job, type JobTrack } from '../api'
+import { fmtBytes } from '../format'
 
 interface Props {
   initial: Job
@@ -20,23 +20,40 @@ const TRACK_LABEL: Record<JobTrack['state'], string> = {
   pending: 'En attente',
   downloading: 'Téléchargement',
   converting: 'Conversion WAV',
-  done: 'Prêt',
+  ready: 'Prêt à envoyer',
+  sending: 'Envoi',
+  done: 'Envoyé',
   error: 'Erreur',
   skipped: 'Ignoré',
 }
 
-/** Avancement d'un morceau : téléchargement 70 %, conversion 30 %. */
+/** Avancement d'un morceau : téléchargement 50 %, conversion 20 %, envoi 30 %. */
 function trackProgress(t: JobTrack): number {
   switch (t.state) {
-    case 'downloading':
-      return t.progress * 0.7
-    case 'converting':
-      return 0.7 + t.progress * 0.3
     case 'pending':
       return 0
+    case 'downloading':
+      return t.progress * 0.5
+    case 'converting':
+      return 0.5 + t.progress * 0.2
+    case 'ready':
+      return 0.7
+    case 'sending':
+      return 0.7 + t.progress * 0.3
     default:
       return 1
   }
+}
+
+/** Lance le téléchargement natif du navigateur (enregistré directement sur l'appareil). */
+function startDownload(jobId: string) {
+  const a = document.createElement('a')
+  a.href = downloadURL(jobId)
+  a.download = ''
+  a.rel = 'noopener'
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
 }
 
 export default function JobPanel({ initial, cfg, onClose }: Props) {
@@ -44,7 +61,19 @@ export default function JobPanel({ initial, cfg, onClose }: Props) {
   const [gone, setGone] = useState(false)
   const [error, setError] = useState('')
   const [reconnect, setReconnect] = useState(0)
+  const triggered = useRef(false)
   const finished = isFinished(job)
+
+  // Dès que le premier morceau est converti, le navigateur lance le
+  // téléchargement : les fichiers arrivent au fil de la conversion et ne
+  // restent pas sur le serveur. Si le navigateur bloque ce lancement
+  // automatique, le bouton « Lancer le téléchargement » reste affiché.
+  useEffect(() => {
+    if (job.ready && !job.streaming && !triggered.current) {
+      triggered.current = true
+      startDownload(job.id)
+    }
+  }, [job.id, job.ready, job.streaming])
 
   // Flux de progression (SSE). Le navigateur se reconnecte seul après une
   // coupure réseau ; si le flux est fermé (tâche disparue, session expirée),
@@ -105,7 +134,9 @@ export default function JobPanel({ initial, cfg, onClose }: Props) {
     return (
       <section className="card">
         <h2>{job.title}</h2>
-        <p className="alert info">Ce téléchargement n'est plus disponible (annulé ou fichiers expirés).</p>
+        <p className="alert info">
+          Ce téléchargement n'existe plus : il a été annulé, interrompu ou n'a jamais été récupéré. Relance-le si besoin.
+        </p>
         <button className="btn primary" onClick={onClose}>Nouvelle playlist</button>
       </section>
     )
@@ -121,7 +152,7 @@ export default function JobPanel({ initial, cfg, onClose }: Props) {
         <h2>{job.title}</h2>
         <p className="muted small">
           {total} morceau{total > 1 ? 'x' : ''} · {job.format_label}
-          {job.done > 0 && ` · ${job.done} prêt${job.done > 1 ? 's' : ''} (${fmtBytes(job.total_size)})`}
+          {job.done > 0 && ` · ${job.done} envoyé${job.done > 1 ? 's' : ''} (${fmtBytes(job.total_size)})`}
           {job.failed > 0 && ` · ${job.failed} en erreur`}
         </p>
         {!finished && (
@@ -134,40 +165,49 @@ export default function JobPanel({ initial, cfg, onClose }: Props) {
                 Position {job.queue_position ?? '?'} dans la file : le serveur traite un téléchargement à la fois.
               </p>
             )}
-            <p className="muted small">
-              Tu peux mettre ton téléphone en veille : le téléchargement continue, mais il est annulé si personne
-              ne suit cette page pendant {cfg.abandon_minutes} minutes.
-            </p>
+            {job.ready && !job.streaming && (
+              <p className="alert info">
+                Le premier morceau est prêt. Si le téléchargement n'a pas démarré tout seul, lance-le :
+              </p>
+            )}
+            {job.streaming ? (
+              <p className="muted small">
+                Les morceaux arrivent dans ton dossier Téléchargements au fil de la conversion
+                {job.single ? '' : ' (une seule archive .zip)'}. Rien n'est gardé sur le serveur : si le
+                téléchargement est interrompu, il faut le relancer.
+              </p>
+            ) : (
+              <p className="muted small">
+                Garde cette page ouverte : le téléchargement démarre dès que le premier morceau est converti. Sans
+                récupération pendant {cfg.abandon_minutes} minutes, la tâche est annulée.
+              </p>
+            )}
           </>
         )}
-        {finished && job.expires_at && job.done > 0 && (
+        {job.state === 'done' && (
           <p className="alert ok">
-            Fichiers disponibles jusqu'à {fmtTime(job.expires_at)}, puis supprimés automatiquement du serveur.
+            {job.failed > 0
+              ? `Terminé : ${job.done} morceau${job.done > 1 ? 'x' : ''} envoyé${job.done > 1 ? 's' : ''}, ${job.failed} en erreur (liste dans ERREURS.txt de l'archive).`
+              : 'Terminé : tout a été envoyé. Vérifie ton dossier Téléchargements.'}{' '}
+            Plus rien n'est conservé sur le serveur.
           </p>
         )}
         {job.state === 'failed' && <p className="alert error">Aucun morceau n'a pu être téléchargé (voir le détail ci-dessous).</p>}
         {error && <p className="alert error" role="alert">{error}</p>}
 
         <div className="row wrap">
-          {job.state === 'done' && (
-            <a className="btn primary" href={zipURL(job.id)} download>
-              Tout télécharger (.zip, {fmtBytes(job.total_size)})
-            </a>
+          {job.ready && !job.streaming && (
+            <button className="btn primary" onClick={() => startDownload(job.id)}>
+              Lancer le téléchargement
+            </button>
           )}
           {!finished && (
-            <button className="btn danger" onClick={() => cancel('Annuler ce téléchargement ? Les fichiers déjà convertis seront supprimés.')}>
+            <button className="btn danger" onClick={() => cancel('Annuler ce téléchargement ?')}>
               Annuler
             </button>
           )}
           {finished && (
-            <>
-              <button className="btn" onClick={onClose}>Nouvelle playlist</button>
-              {job.done > 0 && (
-                <button className="btn danger" onClick={() => cancel('Supprimer les fichiers du serveur maintenant ?')}>
-                  Supprimer les fichiers
-                </button>
-              )}
-            </>
+            <button className="btn" onClick={onClose}>Nouvelle playlist</button>
           )}
         </div>
       </section>
@@ -186,18 +226,14 @@ export default function JobPanel({ initial, cfg, onClose }: Props) {
                     {TRACK_LABEL[t.state]}
                   </span>
                 </span>
-                {(t.state === 'downloading' || t.state === 'converting') && (
+                {(t.state === 'downloading' || t.state === 'converting' || t.state === 'sending') && (
                   <div className="progress">
                     <span style={{ width: `${Math.round(trackProgress(t) * 100)}%` }} />
                   </div>
                 )}
                 {t.error && <span className="err small">{t.error}</span>}
               </div>
-              {t.state === 'done' && (
-                <a className="btn small" href={fileURL(job.id, t.index)} download={t.file_name}>
-                  WAV · {fmtBytes(t.size ?? 0)}
-                </a>
-              )}
+              {t.state === 'done' && t.size ? <span className="muted small">{fmtBytes(t.size)}</span> : null}
             </li>
           ))}
         </ul>
