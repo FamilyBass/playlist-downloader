@@ -16,12 +16,17 @@ die() { echo "ERREUR : $*" >&2; exit 1; }
 [ "$(id -u)" -eq 0 ] || die "lancer avec sudo."
 mkdir -p "$BIN_DIR"
 
-case "$(uname -m)" in
-  aarch64|arm64) YTDLP_ASSET=yt-dlp_linux_aarch64; DENO_ASSET=deno-aarch64-unknown-linux-gnu.zip ;;
-  armv7l|armv6l|armhf) YTDLP_ASSET=yt-dlp_linux_armv7l; DENO_ASSET="" ;;
-  x86_64|amd64) YTDLP_ASSET=yt-dlp_linux; DENO_ASSET=deno-x86_64-unknown-linux-gnu.zip ;;
-  *) die "architecture non supportée : $(uname -m)" ;;
+# Architecture du système (et non du noyau) : sur un Pi, Raspberry Pi OS
+# 32 bits tourne souvent avec un noyau 64 bits (uname -m = aarch64) alors que
+# les programmes 64 bits ne peuvent pas s'y exécuter.
+ARCH="$(dpkg --print-architecture 2>/dev/null || uname -m)"
+case "$ARCH" in
+  arm64|aarch64) YTDLP_ASSET=yt-dlp_linux_aarch64; DENO_ASSET=deno-aarch64-unknown-linux-gnu.zip ;;
+  armhf|armel|armv7l|armv6l) YTDLP_ASSET=yt-dlp_linux_armv7l; DENO_ASSET="" ;;
+  amd64|x86_64) YTDLP_ASSET=yt-dlp_linux; DENO_ASSET=deno-x86_64-unknown-linux-gnu.zip ;;
+  *) die "architecture non supportée : $ARCH" ;;
 esac
+log "Système $ARCH (noyau $(uname -m))."
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
@@ -29,11 +34,12 @@ cd "$WORK"
 
 # remplace DEST par NEW si NEW passe le test, en gardant DEST.prev
 swap_in() {
-  local new="$1" dest="$2" name="$3"
+  local new="$1" dest="$2" name="$3" out
   shift 3
   chmod 755 "$new"
-  if ! "$new" "$@" >/dev/null 2>&1; then
-    die "le nouveau $name ne démarre pas : version actuelle conservée."
+  if ! out="$("$new" "$@" 2>&1)"; then
+    echo "$out" | tail -n 5 >&2
+    die "le nouveau $name ne démarre pas (message ci-dessus) : version actuelle conservée."
   fi
   [ -f "$dest" ] && cp -p "$dest" "$dest.prev"
   install -m 755 "$new" "$dest.new"
@@ -44,7 +50,17 @@ swap_in() {
 YTDLP_URL="https://github.com/yt-dlp/yt-dlp/releases/latest/download"
 curl -fsSL -o SHA2-256SUMS "$YTDLP_URL/SHA2-256SUMS"
 EXPECTED="$(awk -v f="$YTDLP_ASSET" '$2 == f || $2 == "*"f {print $1}' SHA2-256SUMS | head -n1)"
+if [ -z "$EXPECTED" ] && [ "$YTDLP_ASSET" != yt-dlp ]; then
+  # Pas de binaire autonome pour cette architecture : version Python (zipapp).
+  log "$YTDLP_ASSET indisponible : version Python de yt-dlp."
+  YTDLP_ASSET=yt-dlp
+  EXPECTED="$(awk '$2 == "yt-dlp" || $2 == "*yt-dlp" {print $1}' SHA2-256SUMS | head -n1)"
+fi
 [ -n "$EXPECTED" ] || die "empreinte de $YTDLP_ASSET introuvable."
+if [ "$YTDLP_ASSET" = yt-dlp ] && ! command -v python3 >/dev/null; then
+  log "Installation de python3…"
+  apt-get install -y python3 >/dev/null
+fi
 CURRENT="$(sha256sum "$BIN_DIR/yt-dlp" 2>/dev/null | awk '{print $1}' || true)"
 if [ "$EXPECTED" = "$CURRENT" ]; then
   log "yt-dlp déjà à jour ($("$BIN_DIR/yt-dlp" --version 2>/dev/null || echo '?'))."

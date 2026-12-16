@@ -68,8 +68,9 @@ trap 'rm -rf "$WORK"' EXIT
 cd "$WORK"
 
 log "Téléchargement de $ASSET…"
-curl -fsSL -o "$ASSET" "$BASE/$ASSET"
-curl -fsSL -o "$ASSET.sha256" "$BASE/$ASSET.sha256"
+if ! curl -fsSL -o "$ASSET" "$BASE/$ASSET" || ! curl -fsSL -o "$ASSET.sha256" "$BASE/$ASSET.sha256"; then
+  die "$ASSET absent de la release $TAG : la compilation (GitHub Actions) est sans doute encore en cours ou a échoué. Réessayer dans quelques minutes, ou installer la version précédente : sudo bash $0 <tag>."
+fi
 EXPECTED="$(awk '{print $1}' "$ASSET.sha256")"
 ACTUAL="$(sha256sum "$ASSET" | awk '{print $1}')"
 [ -n "$EXPECTED" ] && [ "$EXPECTED" = "$ACTUAL" ] || die "empreinte invalide (attendu $EXPECTED, obtenu $ACTUAL)."
